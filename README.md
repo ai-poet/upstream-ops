@@ -327,7 +327,7 @@ IMAGE_TAG=v0.0.10
 Use the MySQL compose file together with the base compose file:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.mysql.yml up -d
 ```
 
 Required `.env` values:

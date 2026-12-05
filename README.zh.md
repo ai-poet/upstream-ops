@@ -341,7 +341,7 @@ IMAGE_TAG=v0.0.10
 如果不想使用 SQLite，可以叠加 MySQL 配置：
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.mysql.yml up -d
 ```
 
 `.env` 至少设置：

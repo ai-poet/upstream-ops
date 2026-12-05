@@ -21,7 +21,7 @@ services:
     ports:
       - "${HTTP_PORT:-8080}:8418"
     volumes:
-      - ./data:/app/data
+      - ../data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O- http://localhost:8418/healthz >/dev/null"]
       interval: 15s
