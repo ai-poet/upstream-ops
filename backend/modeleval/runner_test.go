@@ -59,9 +59,9 @@ func TestRunner_PlanRunJudgeAndNotifyDedupe(t *testing.T) {
 		if r.RequestID == "" || r.InputTokens == 0 || r.OutputTokens == 0 || r.DurationMS < 0 || r.ActualCost <= 0 || r.AttemptCount != 1 {
 			t.Fatalf("result fields missing: %+v", r)
 		}
-		// Anthropic thinking 预算不会写入用量日志的强度字段，回读为空且不提示
-		if r.ReasoningEffort == "" || (r.Protocol != ProtocolAnthropic && r.EffortEcho != r.ReasoningEffort) || r.EffortMismatch || r.Warning != "" {
-			t.Fatalf("effort fields: req=%q echo=%q mismatch=%v warn=%q", r.ReasoningEffort, r.EffortEcho, r.EffortMismatch, r.Warning)
+		// 所有协议（含 Anthropic thinking budget）的生效强度均回读写入用量日志
+		if r.ReasoningEffort == "" || r.EffortEcho != r.ReasoningEffort || r.EffortMismatch || r.Warning != "" {
+			t.Fatalf("effort fields: proto=%s req=%q echo=%q mismatch=%v warn=%q", r.Protocol, r.ReasoningEffort, r.EffortEcho, r.EffortMismatch, r.Warning)
 		}
 		if r.Protocol == ProtocolChat && (r.FirstTokenMS == nil || r.ClientFirstTokenMS == nil || r.TPS == nil) {
 			t.Fatalf("stream timing missing: %+v", r)

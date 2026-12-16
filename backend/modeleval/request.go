@@ -87,20 +87,9 @@ func buildRequest(protocolName, model string, p PromptSpec, effort string) (*bui
 	return out, nil
 }
 
-// expectedEffortEcho 写入请求体后的实际强度档位（与用量日志 reasoning_effort 对比）。
+// expectedEffortEcho 写入请求体后的实际强度档位（与用量日志 reasoning_effort 对比，复用协议统一换算）。
 func expectedEffortEcho(kind protocol.Kind, intent protocol.ReasoningIntent, maxTokens int) string {
-	switch kind {
-	case protocol.KindAnthropic:
-		if budget, ok := intent.AnthropicBudget(maxTokens); ok {
-			return protocol.BudgetToLevel(budget)
-		}
-		if intent.Mode == protocol.ReasoningNone {
-			return "none"
-		}
-		return ""
-	default:
-		return intent.OpenAIEffort()
-	}
+	return protocol.EffectiveReasoningLabel(kind, intent, maxTokens)
 }
 
 // compareEffort 对比请求强度与用量日志回读强度，返回 (是否不一致, 提示)。
@@ -108,16 +97,32 @@ func compareEffort(requested, expected, echo string) (bool, string) {
 	if requested == "" {
 		return false, ""
 	}
+	reqNorm := protocol.NormalizeReasoningLevel(requested)
+	if reqNorm == "" {
+		reqNorm = strings.ToLower(strings.TrimSpace(requested))
+	}
+	want := protocol.NormalizeReasoningLevel(expected)
+	if want == "" {
+		want = strings.ToLower(strings.TrimSpace(expected))
+	}
 	echoNorm := protocol.NormalizeReasoningLevel(echo)
 	if echoNorm == "" {
 		echoNorm = strings.ToLower(strings.TrimSpace(echo))
 	}
-	if echoNorm == "" {
-		return false, "用量日志未记录推理强度，无法确认请求强度 " + requested + " 是否生效"
-	}
-	want := expected
 	if want == "" {
-		want = requested
+		if reqNorm == "auto" && echoNorm == "" {
+			return false, ""
+		}
+		if echoNorm == "" {
+			return true, "请求强度 " + requested + " 未在目标协议生效（用量日志回读为空）"
+		}
+		if echoNorm != reqNorm {
+			return true, "请求强度 " + requested + "，用量日志回读为 " + echo
+		}
+		return false, ""
+	}
+	if echoNorm == "" {
+		return true, "请求强度 " + requested + "（预期 " + want + "），但用量日志未记录生效的推理强度"
 	}
 	if echoNorm != want {
 		return true, "请求强度 " + requested + "（预期 " + want + "），用量日志回读为 " + echo

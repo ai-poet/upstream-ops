@@ -301,15 +301,28 @@ func TestFormatHeadersPlain_Complete(t *testing.T) {
 	h.Add("X-Custom", "a")
 	h.Add("X-Custom", "b")
 	h.Set("Set-Cookie", "session=secret")
+	h.Set("x-goog-api-key", "AIza-secret-goog")
+	h.Set("api-key", "sk-secret-azure")
+	h.Set("x-api-key", "sk-secret-anth")
 	plain := formatHeadersPlain(h, 0)
 	if !strings.Contains(plain, "X-Custom: a") || !strings.Contains(plain, "X-Custom: b") {
 		t.Fatalf("want multi-value headers, got:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Set-Cookie: [redacted]") {
-		t.Fatalf("want redacted cookie, got:\n%s", plain)
+	for _, want := range []string{
+		"Set-Cookie: [redacted]",
+		"X-Goog-Api-Key: [redacted]",
+		"Api-Key: [redacted]",
+		"X-Api-Key: [redacted]",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("want %q in plain headers, got:\n%s", want, plain)
+		}
 	}
-	if strings.Contains(plain, "secret") {
-		t.Fatalf("leaked secret:\n%s", plain)
+	debugJSON := formatDebugHeaders(h, 0, 0)
+	for _, secret := range []string{"secret", "AIza-secret-goog", "sk-secret-azure", "sk-secret-anth"} {
+		if strings.Contains(plain, secret) || strings.Contains(debugJSON, secret) {
+			t.Fatalf("leaked secret %q:\nplain=%s\njson=%s", secret, plain, debugJSON)
+		}
 	}
 }
 

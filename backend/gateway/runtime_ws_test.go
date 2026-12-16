@@ -150,3 +150,95 @@ func TestE2E_ResponsesWebSocketNoNativeRoute(t *testing.T) {
 		t.Fatalf("usage rows = %d, want 0", n)
 	}
 }
+
+// Responses WebSocket：客户端模型后缀与映射目标后缀剥离、应用推理意图并记录生效 effort。
+func TestE2E_ResponsesWebSocket_ReasoningSuffix(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		upFirst []byte
+	)
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		_, first, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		upFirst = first
+		mu.Unlock()
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_ws"}}`))
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_ws","usage":{"input_tokens":10,"output_tokens":5}}}`))
+		_, _, _ = conn.Read(ctx)
+	}))
+	t.Cleanup(upSrv.Close)
+
+	h := newE2E(t, func(g *storage.GatewayGroup) {
+		g.ModelMappingJSON = `{"gpt-mid":"gpt-up"}`
+	}, e2eRouteSpec{
+		Upstream: &mockUpstream{Server: upSrv},
+		Protocol: "openai_responses",
+		Mapping:  `{"gpt-x":"gpt-mid(max)"}`,
+	})
+	gw := httptest.NewServer(h.engine)
+	t.Cleanup(gw.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(gw.URL, "http")+"/v1/responses", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + h.key}},
+	})
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-x(low)","input":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, msg, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if strings.Contains(string(msg), "response.completed") {
+			break
+		}
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+
+	mu.Lock()
+	first := upFirst
+	mu.Unlock()
+	var reqMap map[string]any
+	if err := json.Unmarshal(first, &reqMap); err != nil {
+		t.Fatal(err)
+	}
+	if reqMap["model"] != "gpt-up" {
+		t.Fatalf("upstream model = %v, want gpt-up", reqMap["model"])
+	}
+	reasoning, _ := reqMap["reasoning"].(map[string]any)
+	if reasoning == nil || reasoning["effort"] != "xhigh" {
+		t.Fatalf("upstream reasoning = %v, want effort=xhigh (mapping max -> xhigh)", reasoning)
+	}
+
+	var item storage.GatewayUsageLogItem
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err == nil && page != nil && len(page.Items) > 0 {
+			item = page.Items[0]
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no usage log written: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if item.RequestedModel != "gpt-x" || item.UpstreamModel != "gpt-up" || item.ReasoningEffort != "xhigh" {
+		t.Fatalf("ws usage = req:%q up:%q effort:%q", item.RequestedModel, item.UpstreamModel, item.ReasoningEffort)
+	}
+}

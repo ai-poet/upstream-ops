@@ -206,6 +206,9 @@ func (cv *Conversion) finishRequest(out []byte) []byte {
 
 // HasExplicitReasoning 源请求是否显式带了推理 / 思考设置。
 func HasExplicitReasoning(kind Kind, body []byte) bool {
+	if RequestIntent(kind, body).IsSet() {
+		return true
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return false
@@ -222,17 +225,11 @@ func HasExplicitReasoning(kind Kind, body []byte) bool {
 	case KindAnthropic:
 		return present("thinking") || present("output_config")
 	case KindGemini:
-		var cfg struct {
-			GenerationConfig struct {
-				ThinkingConfig json.RawMessage `json:"thinkingConfig"`
-				ThinkingSnake  json.RawMessage `json:"thinking_config"`
-			} `json:"generationConfig"`
-		}
-		if json.Unmarshal(body, &cfg) != nil {
+		var m map[string]any
+		if json.Unmarshal(body, &m) != nil {
 			return false
 		}
-		set := func(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
-		return set(cfg.GenerationConfig.ThinkingConfig) || set(cfg.GenerationConfig.ThinkingSnake)
+		return geminiThinkingConfig(m) != nil
 	}
 	return false
 }

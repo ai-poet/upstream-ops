@@ -5,13 +5,17 @@
 package gateway
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/tidwall/gjson"
 )
 
 // runAttempt 一次上游尝试；budget 是本路由剩下的重试次数（失败后由它决定重试还是收尾、冷却）。
@@ -61,17 +65,25 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 	// 转发：组+路由 UA 三选一（透传 / 组 / 自定义）
 	applyRouteUserAgent(target, req.group, &at.route)
 
-	// 映射目标也可以带推理后缀（如 claude-opus-4-6(high)），优先于客户端后缀；
-	// 兜底确保直接调用 prepareAttempt 时同样剥离并同步用量展示档位。
-	if !at.reasoningIntent.IsSet() && req.reasoningIntent.IsSet() {
-		at.reasoningIntent = req.reasoningIntent
+	// 推理意图优先级：映射目标后缀 > 客户端后缀 > 入站 body 显式意图。
+	// 兜底确保直接调用 prepareAttempt 时同样剥离映射目标后缀。
+	suffixIntent := at.reasoningIntent
+	if !suffixIntent.IsSet() && req.reasoningIntent.IsSet() {
+		suffixIntent = req.reasoningIntent
 	}
 	if base, intent := protocol.ParseReasoningSuffix(at.upstreamModel); intent.IsSet() {
-		at.upstreamModel, at.reasoningIntent = base, intent
+		at.upstreamModel, suffixIntent = base, intent
 	}
-	if at.reasoningIntent.IsSet() {
-		at.reasoningEffort = at.reasoningIntent.Label()
-		at.meta.ReasoningEffort = at.reasoningEffort
+	at.reasoningIntent = suffixIntent
+	bodyIntent := req.bodyReasoningIntent
+	if !bodyIntent.IsSet() {
+		bodyIntent = protocol.RequestIntent(kind, req.body)
+	}
+	finalIntent := bodyIntent
+	fromSuffix := false
+	if suffixIntent.IsSet() {
+		finalIntent = suffixIntent
+		fromSuffix = true
 	}
 
 	// 协议：路由显式优先；route=auto 且为 provider 时用 provider 默认
@@ -90,15 +102,27 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 	}
 
 	body := req.body
-	if at.upstreamModel != req.model && isMultipartContentType(req.contentType) {
+	if isMultipartContentType(req.contentType) && at.upstreamModel != "" &&
+		(at.upstreamModel != req.model || (req.rawModel != "" && at.upstreamModel != req.rawModel)) {
 		body = rewriteMultipartModel(req.contentType, req.body, at.upstreamModel)
 	}
-	fwdBody, upstreamPath, plan, convErr := planUpstreamRequest(req.convCtx, body, kind, at.upstreamKind, req.model, at.upstreamModel, req.stream, path)
-	if convErr == nil && at.reasoningIntent.IsSet() && !protocol.IsPassthroughEndpoint(path) {
+	// 跨协议转 Anthropic 且存在最终推理意图时，先剥离源推理字段再转换，
+	// 避免 relaykit / legacy 提前抬高 max_tokens 或丢掉 temperature / top_p，再由 ApplyReasoningIntentForModel 统一渲染。
+	bodyForPlan := body
+	if !protocol.IsPassthroughEndpoint(path) && finalIntent.IsSet() &&
+		protocol.NeedsBodyConvert(kind, at.upstreamKind) &&
+		protocol.NormalizeKind(at.upstreamKind) == protocol.KindAnthropic {
+		bodyForPlan = protocol.StripRequestReasoning(kind, body)
+	}
+	fwdBody, upstreamPath, plan, convErr := planUpstreamRequest(req.convCtx, bodyForPlan, kind, at.upstreamKind, req.model, at.upstreamModel, req.stream, path)
+	appliedIntent := false
+	if convErr == nil && !protocol.IsPassthroughEndpoint(path) && finalIntent.IsSet() && (plan.Converted || fromSuffix) {
 		var applyErr error
-		fwdBody, applyErr = protocol.ApplyReasoningIntentForModel(at.upstreamKind, fwdBody, at.reasoningIntent, at.upstreamModel)
+		fwdBody, applyErr = protocol.ApplyReasoningIntentForModel(at.upstreamKind, fwdBody, finalIntent, at.upstreamModel)
 		if applyErr != nil {
 			convErr = &errProtocolConvert{err: applyErr}
+		} else {
+			appliedIntent = true
 		}
 	}
 	if convErr != nil {
@@ -152,7 +176,75 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 	at.meta.ProtocolConverted = plan.Converted
 	at.meta.UpstreamURL = joinUpstreamURL(target.BaseURL, upstreamPath)
 	at.meta.BillingInput = req.billing
+	if !protocol.IsPassthroughEndpoint(path) {
+		at.reasoningEffort = effectiveAttemptReasoningEffort(
+			at.upstreamKind, at.upstreamModel, req.model, fwdBody,
+			finalIntent, appliedIntent, req.thinkingEnabled,
+		)
+		at.meta.ReasoningEffort = at.reasoningEffort
+	}
 	return attemptProceed
+}
+
+// effectiveAttemptReasoningEffort 计算本次上游尝试实际生效的推理强度标签，
+// 用于用量日志展示、计费倍率（ReasoningEffortMultipliers）与模型测试回读。
+func effectiveAttemptReasoningEffort(
+	upstreamKind protocolKind,
+	upstreamModel, requestedModel string,
+	fwdBody []byte,
+	finalIntent protocol.ReasoningIntent,
+	appliedIntent bool,
+	thinkingEnabled bool,
+) string {
+	upKind := protocol.NormalizeKind(upstreamKind)
+	if appliedIntent {
+		switch upKind {
+		case protocol.KindAnthropic:
+			maxTokens := int(gjson.GetBytes(fwdBody, "max_tokens").Int())
+			return protocol.EffectiveReasoningLabel(upKind, finalIntent, maxTokens)
+		case protocol.KindGemini:
+			if rendered := protocol.RequestIntent(protocol.KindGemini, fwdBody); rendered.IsSet() {
+				return rendered.Label()
+			}
+			return ""
+		default:
+			return protocol.EffectiveReasoningLabel(upKind, finalIntent, 0)
+		}
+	}
+	// 同协议透传（未改写原生 body）：按目标协议原生语义提取生效档位
+	switch upKind {
+	case protocol.KindAnthropic:
+		if looksLikeJSONObject(fwdBody) {
+			if e := normalizeClaudeOutputEffort(gjson.GetBytes(fwdBody, "output_config.effort").String()); e != "" {
+				return e
+			}
+			thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(fwdBody, "thinking.type").String()))
+			switch thinkingType {
+			case "disabled":
+				return "none"
+			case "enabled":
+				if budget := int(gjson.GetBytes(fwdBody, "thinking.budget_tokens").Int()); budget > 0 {
+					return protocol.BudgetToLevel(budget)
+				}
+				return ApplyThinkingEnabledEffortFallback("", true, upstreamModel, requestedModel)
+			case "adaptive":
+				if fb := ApplyThinkingEnabledEffortFallback("", true, upstreamModel, requestedModel); fb != "" {
+					return fb
+				}
+				return "high"
+			}
+		}
+	default:
+		if finalIntent.IsSet() {
+			return protocol.EffectiveReasoningLabel(upKind, finalIntent, 0)
+		}
+	}
+	// 未显式指定推理参数：尝试从模型名末段推导（如 o3-high）或国产 thinking-enabled 兜底
+	derived := deriveReasoningEffortFromModel(upstreamModel)
+	if derived == "" {
+		derived = deriveReasoningEffortFromModel(requestedModel)
+	}
+	return ApplyThinkingEnabledEffortFallback(derived, thinkingEnabled, upstreamModel, requestedModel)
 }
 
 // sendAttempt 发给上游。流式边读上游 SSE 边写客户端（Committed 后禁止 retry/failover）；非流式整包读回。
@@ -300,28 +392,52 @@ func (rt *Runtime) committedStreamErrorInfo(req *relayRequest, at *relayAttempt,
 // 必要时暂停 / 停用路由，并记一条用量。
 func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st *failoverState, out attemptOutcome, budget *routeTryBudget) attemptNext {
 	c := req.c
-	errInfo := rt.attemptErrorInfo(req, at, out)
+	// 200 空流但携带上游结构化 JSON 错误体（如 quota exhausted / overloaded）：
+	// 提取语义状态码参与失败分类，避免一律按 transport 重试；对外与详情使用安全转换后的错误体。
+	effectiveStatus := out.Status
+	effectiveErr := out.Err
+	structuredEmptyStream := false
+	var safeEmptyBody []byte
+	if errors.Is(out.Err, errEmptyUpstreamStream) {
+		if semStatus, ok := emptyStreamJSONErrorStatus(out.Body); ok {
+			structuredEmptyStream = true
+			effectiveStatus = semStatus
+			effectiveErr = nil
+			safeEmptyBody = safeEmptyStreamErrorBody(out.Body, req.in.Kind, at.upstreamKind, at.plan != nil && at.plan.Converted, semStatus)
+		}
+	}
+	var errInfo usageErrorInfo
+	if structuredEmptyStream {
+		errInfo = rt.buildUpstreamErrorInfoCfg(rt.gatewayRuntime(), nil, effectiveStatus, out.Headers, safeEmptyBody, at.meta.UpstreamURL, c.Request.Method)
+	} else {
+		errInfo = rt.attemptErrorInfo(req, at, out)
+	}
 	// 客户端断开 / 请求 context 已取消：父 context 污染会导致后续重试/顺延全部变成
 	// "context canceled"，且误伤路由冷却。此类错误应立刻停止，不再重试/顺延/冷却。
 	clientCanceled := isClientContextError(out.Err, c) || out.ClientDisconnected
 	if clientCanceled {
 		annotateClientContextError(&errInfo, c, at.meta.UpstreamURL, c.Request.Method, out.Err)
 	}
-	decision := rt.classifyFailure(req.group, out.Status, out.Headers, out.Body, out.Err, req.in.TaskID != "", req.model, at.upstreamModel)
+	decision := rt.classifyFailure(req.group, effectiveStatus, out.Headers, out.Body, effectiveErr, req.in.TaskID != "", req.model, at.upstreamModel)
 	// 这条路由没有这个模型：10 分钟内同模型的请求把它排到最后（见 session_affinity.go）
 	if decision.Action == failSkipRoute && decision.Reason == "model_unavailable" {
 		rt.modelGaps.note(at.route.ID, req.model)
 	}
 	st.lastEcho, st.lastHeaders = false, nil
-	if out.Err != nil {
-		st.lastErr = out.Err
+	if effectiveErr != nil {
+		st.lastErr = effectiveErr
 	} else {
-		st.lastEcho, st.lastHeaders = decision.Action == failSwitchRoute, out.Headers
-		st.lastStatus = out.Status
-		st.lastBody = convertErrorBody(out.Body, req.in.Kind, at.upstreamKind, at.plan.Converted)
-		st.lastErr = fmt.Errorf("upstream status %d: %s", out.Status, errInfo.Summary)
+		st.lastStatus = effectiveStatus
+		if structuredEmptyStream {
+			st.lastEcho = decision.Action == failSwitchRoute
+			st.lastBody = safeEmptyBody
+		} else {
+			st.lastEcho, st.lastHeaders = decision.Action == failSwitchRoute, out.Headers
+			st.lastBody = convertErrorBody(out.Body, req.in.Kind, at.upstreamKind, at.plan.Converted)
+		}
+		st.lastErr = fmt.Errorf("upstream status %d: %s", effectiveStatus, errInfo.Summary)
 	}
-	failed := usageOutcome{status: out.Status, errInfo: errInfo, durationMS: out.durationMS, firstTokenMS: out.FirstTokenMS, err: out.Err}
+	failed := usageOutcome{status: effectiveStatus, errInfo: errInfo, durationMS: out.durationMS, firstTokenMS: out.FirstTokenMS, err: effectiveErr}
 
 	// thinking 签名错误：去掉 thinking 块在同一路由补试一次，不占组配置的重试次数（同 sub2api）
 	if !clientCanceled && shouldRetryWithoutThinking(at, out) {
@@ -333,17 +449,21 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 	}
 
 	// 不可重试的错误（默认 4xx、上下文超长等）：直接回显给客户端
-	if decision.Action == failStop && !clientCanceled && out.Err == nil {
+	if decision.Action == failStop && !clientCanceled && effectiveErr == nil {
 		rt.markTrail(at, &failed.errInfo, decision.Reason, nextActionStop)
 		rt.recordAttempt(req, at, failed)
-		return st.fail(upstreamError(out.Status, st.lastBody, out.Headers))
+		var echoHeaders http.Header
+		if !structuredEmptyStream {
+			echoHeaders = out.Headers
+		}
+		return st.fail(upstreamError(effectiveStatus, st.lastBody, echoHeaders))
 	}
 
 	// 还能不能在本路由重试：组配置的次数用完后，传输层瞬时错误还可补试一次
-	transient := isTransientTransportError(out.Err)
+	transient := isTransientTransportError(effectiveErr)
 	willRetry := !clientCanceled && req.policy.enabled && decision.Action == failRetry && budget.take(transient)
 	if !clientCanceled { // 客户端取消不冷却
-		at.meta.CooldownUntil = rt.pauseRouteAfterFailure(req, at, decision, errInfo, out.Status, !willRetry, transient)
+		at.meta.CooldownUntil = rt.pauseRouteAfterFailure(req, at, decision, errInfo, effectiveStatus, !willRetry, transient)
 	}
 	var action string
 	switch {
@@ -368,7 +488,7 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 			"attempt", at.no,
 			"attempt_kind", at.kind,
 			"route_id", at.route.ID,
-			"status", out.Status,
+			"status", effectiveStatus,
 			"upstream_url", at.meta.UpstreamURL,
 			"err", errInfo.Summary,
 			"decision", decision.Reason,
@@ -384,6 +504,92 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 		return attemptRetry
 	}
 	return attemptNextRoute
+}
+
+// emptyStreamJSONErrorStatus 解析 200 空流里夹带的上游结构化 JSON 错误体，提取语义 HTTP 状态码。
+// 覆盖 OpenAI / Anthropic / Gemini（含数组形态）；非结构化错误体返回 ok=false。
+func emptyStreamJSONErrorStatus(body []byte) (int, bool) {
+	trim := bytes.TrimSpace(body)
+	if len(trim) == 0 || (trim[0] != '{' && trim[0] != '[') || !gjson.ValidBytes(trim) {
+		return 0, false
+	}
+	if trim[0] == '[' {
+		arr := gjson.ParseBytes(trim).Array()
+		if len(arr) == 0 {
+			return 0, false
+		}
+		trim = []byte(arr[0].Raw)
+		if !gjson.GetBytes(trim, "@this").IsObject() {
+			return 0, false
+		}
+	}
+	errField := gjson.GetBytes(trim, "error")
+	hasErrObj := errField.IsObject() || (errField.Type == gjson.String && strings.TrimSpace(errField.Str) != "")
+	isErrType := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(trim, "type").String()), "error")
+	if !hasErrObj && !isErrType {
+		return 0, false
+	}
+	for _, path := range []string{"error.status_code", "error.status", "error.code", "status_code", "status"} {
+		r := gjson.GetBytes(trim, path)
+		if !r.Exists() {
+			continue
+		}
+		var code int
+		switch r.Type {
+		case gjson.Number:
+			code = int(r.Int())
+		case gjson.String:
+			if n, err := strconv.Atoi(strings.TrimSpace(r.Str)); err == nil {
+				code = n
+			}
+		}
+		if code >= 400 && code <= 599 {
+			return code, true
+		}
+	}
+	codeStr, typStr, _ := upstreamErrorFields(trim)
+	combined := strings.ToLower(strings.TrimSpace(typStr + " " + codeStr))
+	switch {
+	case strings.Contains(combined, "insufficient_quota"),
+		strings.Contains(combined, "rate_limit"),
+		strings.Contains(combined, "resource_exhausted"):
+		return http.StatusTooManyRequests, true
+	case strings.Contains(combined, "authentication"),
+		strings.Contains(combined, "unauthenticated"),
+		strings.Contains(combined, "invalid_api_key"),
+		strings.Contains(combined, "unauthorized"):
+		return http.StatusUnauthorized, true
+	case strings.Contains(combined, "permission"),
+		strings.Contains(combined, "forbidden"):
+		return http.StatusForbidden, true
+	case strings.Contains(combined, "invalid_request"),
+		strings.Contains(combined, "invalid_argument"):
+		return http.StatusBadRequest, true
+	case strings.Contains(combined, "overloaded"):
+		return 529, true
+	case strings.Contains(combined, "not_found"):
+		return http.StatusNotFound, true
+	default:
+		return http.StatusBadGateway, true
+	}
+}
+
+// safeEmptyStreamErrorBody 把 200 空流夹带的上游 JSON 错误经 convertErrorBody 转为安全客户端错误体，
+// 仅保留错误类型与截断后的 message，避免回显敏感字段或原始大段 JSON。
+func safeEmptyStreamErrorBody(body []byte, client, upstream protocolKind, converted bool, status int) []byte {
+	norm := convertErrorBody(body, client, upstream, converted)
+	typ, msg, code := extractUpstreamError(norm)
+	if msg == "" {
+		_, msg, _ = extractUpstreamError(body)
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("upstream returned error status %d", status)
+	}
+	msg = truncateRunes(msg, 500)
+	if status >= 400 && status <= 599 {
+		code = status
+	}
+	return renderClientError(client, typ, msg, code)
 }
 
 // attemptErrorInfo 失败尝试的错误说明；首字超时单独说明等了多久、可能已计费。

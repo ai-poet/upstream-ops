@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway/pricing"
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -379,5 +380,36 @@ func TestAggregateSeries(t *testing.T) {
 	out := aggregateSeries(1, res)
 	if len(out) != 2 || out[0].Status != seriesFail || out[0].Sample != "boom" || out[1].Status != seriesPass {
 		t.Fatalf("aggregate = %+v", out)
+	}
+}
+
+func TestExpectedEffortEchoAndCompare(t *testing.T) {
+	if got := expectedEffortEcho(protocol.KindOpenAIChat, protocol.IntentFromLevel("max"), 8192); got != "xhigh" {
+		t.Fatalf("openai max = %q", got)
+	}
+	if got := expectedEffortEcho(protocol.KindOpenAIChat, protocol.IntentFromLevel("none"), 8192); got != "none" {
+		t.Fatalf("openai none = %q", got)
+	}
+	if got := expectedEffortEcho(protocol.KindOpenAIChat, protocol.IntentFromLevel("minimal"), 8192); got != "minimal" {
+		t.Fatalf("openai minimal = %q", got)
+	}
+	if got := expectedEffortEcho(protocol.KindAnthropic, protocol.IntentFromLevel("high"), 32768); got != "high" {
+		t.Fatalf("anthropic high = %q", got)
+	}
+	if got := expectedEffortEcho(protocol.KindAnthropic, protocol.IntentFromLevel("high"), 1024); got != "" {
+		t.Fatalf("anthropic tight max_tokens = %q", got)
+	}
+
+	if mismatch, warn := compareEffort("max", "xhigh", "xhigh"); mismatch || warn != "" {
+		t.Fatalf("max->xhigh should match: mismatch=%v warn=%q", mismatch, warn)
+	}
+	if mismatch, warn := compareEffort("high", "high", ""); !mismatch || warn == "" {
+		t.Fatalf("empty echo when high expected must mismatch: mismatch=%v warn=%q", mismatch, warn)
+	}
+	if mismatch, warn := compareEffort("high", "", ""); !mismatch || warn == "" {
+		t.Fatalf("ineffective high (e.g. max_tokens too small) must mismatch: mismatch=%v warn=%q", mismatch, warn)
+	}
+	if mismatch, warn := compareEffort("none", "none", "none"); mismatch || warn != "" {
+		t.Fatalf("none should match: mismatch=%v warn=%q", mismatch, warn)
 	}
 }

@@ -182,6 +182,20 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 		UserAgent:             c.Request.UserAgent(),
 		CreatedAt:             time.Now(),
 	}
+	if c != nil && c.Request != nil {
+		if collect := usageCollectorFromContext(c.Request.Context()); collect != nil {
+			snapshot := *item
+			if snapshot.CooldownUntil != nil {
+				t := *snapshot.CooldownUntil
+				snapshot.CooldownUntil = &t
+			}
+			if snapshot.FirstTokenMS != nil {
+				ms := *snapshot.FirstTokenMS
+				snapshot.FirstTokenMS = &ms
+			}
+			collect(snapshot)
+		}
+	}
 	rt.saveUsageLog(item)
 	if u.success && cost.ActualCost > 0 {
 		rt.addKeyQuotaUsed(u.key.ID, cost.ActualCost)

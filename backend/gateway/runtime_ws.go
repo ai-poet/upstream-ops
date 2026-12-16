@@ -61,20 +61,25 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 		writeWSResponsesFailed(ctx, client, "invalid_request_error", "first WebSocket message must be response.create")
 		return
 	}
-	requestedModel, err := wsResponsesCreateModel(first)
+	rawRequestedModel, err := wsResponsesCreateModel(first)
 	if err != nil {
 		writeWSResponsesFailed(ctx, client, "invalid_request_error", err.Error())
 		return
 	}
+	requestedModel, suffixIntent := protocol.ParseReasoningSuffix(rawRequestedModel)
+	bodyIntent := protocol.RequestIntent(protocol.KindOpenAIResponses, first)
 
 	req := &relayRequest{
-		c:      c,
-		in:     forwardRequest{Path: wsResponsesPath, Kind: protocol.KindOpenAIResponses},
-		id:     reqID,
-		key:    auth.Key,
-		group:  auth.Group,
-		model:  requestedModel,
-		stream: true,
+		c:                   c,
+		in:                  forwardRequest{Path: wsResponsesPath, Kind: protocol.KindOpenAIResponses},
+		id:                  reqID,
+		key:                 auth.Key,
+		group:               auth.Group,
+		rawModel:            rawRequestedModel,
+		model:               requestedModel,
+		reasoningIntent:     suffixIntent,
+		bodyReasoningIntent: bodyIntent,
+		stream:              true,
 	}
 	first, err = rt.applyResponsesWebSocketSystemPrompt(req.group, req.key, first)
 	if err != nil {
@@ -110,13 +115,26 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 	defer upstream.CloseNow()
 
 	first = RewriteModelInBody(first, at.upstreamModel)
+	appliedIntent := false
+	finalIntent := req.bodyReasoningIntent
+	if at.reasoningIntent.IsSet() {
+		finalIntent = at.reasoningIntent
+		if updated, applyErr := protocol.ApplyReasoningIntentForModel(protocol.KindOpenAIResponses, first, at.reasoningIntent, at.upstreamModel); applyErr == nil {
+			first = updated
+			appliedIntent = true
+		}
+	}
 	if err := upstream.Write(ctx, websocket.MessageText, first); err != nil {
 		writeWSResponsesFailed(ctx, client, "upstream_error", "failed to send response.create: "+err.Error())
 		return
 	}
 
 	facts := scanRequestFacts(wsResponsesPath, first)
-	req.serviceTier, req.reasoningEffort, req.billing = facts.serviceTier, facts.reasoningEffort, facts.billing
+	req.serviceTier, req.billing = facts.serviceTier, facts.billing
+	req.reasoningEffort = effectiveAttemptReasoningEffort(
+		protocol.KindOpenAIResponses, at.upstreamModel, req.model, first,
+		finalIntent, appliedIntent, facts.thinkingEnabled,
+	)
 	at.meta = usageRecordMeta{
 		InboundEndpoint: wsResponsesPath, UpstreamEndpoint: wsResponsesPath,
 		InboundProtocol: string(protocol.KindOpenAIResponses), UpstreamProtocol: string(protocol.KindOpenAIResponses),
@@ -212,6 +230,11 @@ func (rt *Runtime) relayResponsesWebSocket(ctx context.Context, ws *wsRelay) {
 				return
 			}
 			payload = RewriteModelInBody(payload, ws.at.upstreamModel)
+			if ws.at.reasoningIntent.IsSet() && isWSResponsesCreateEvent(payload) {
+				if updated, applyErr := protocol.ApplyReasoningIntentForModel(protocol.KindOpenAIResponses, payload, ws.at.reasoningIntent, ws.at.upstreamModel); applyErr == nil {
+					payload = updated
+				}
+			}
 			if err := ws.upstream.Write(ctx, websocket.MessageText, payload); err != nil {
 				rt.endResponsesWebSocket(ctx, ws, ws.tokens, false, "upstream_error", err.Error(), err.Error())
 				return
@@ -267,7 +290,9 @@ func (rt *Runtime) endResponsesWebSocket(ctx context.Context, ws *wsRelay, token
 
 // recordResponsesWebSocket 记一条会话用量（会话结束时调用一次）。
 func (rt *Runtime) recordResponsesWebSocket(ws *wsRelay, tokens pricing.UsageTokens, success bool, errType, errText string) {
-	if rt.Usage == nil {
+	hasCollector := ws.req != nil && ws.req.c != nil && ws.req.c.Request != nil &&
+		usageCollectorFromContext(ws.req.c.Request.Context()) != nil
+	if rt.Usage == nil && !hasCollector {
 		return
 	}
 	ws.at.meta.BillingInput = ws.at.meta.BillingInput.WithResponse(ws.body.Bytes())
@@ -315,6 +340,13 @@ func wsResponsesCreateModel(body []byte) (string, error) {
 		return "", errors.New("first WebSocket message must be response.create")
 	}
 	return strings.TrimSpace(event.Model), nil
+}
+
+func isWSResponsesCreateEvent(body []byte) bool {
+	var event struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(body, &event) == nil && event.Type == "response.create"
 }
 
 func wsResponsesTerminal(body []byte) (terminal, success bool, errType, errText string) {

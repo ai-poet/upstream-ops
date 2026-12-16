@@ -33,6 +33,26 @@ func internalGatewayKeyID(ctx context.Context) (uint, bool) {
 	return id, ok && id > 0
 }
 
+// usageCollectorKey 进程内用量采集回调的 context 键。类型未导出，外部 HTTP 无法注入。
+type usageCollectorKey struct{}
+
+// WithUsageCollector 在进程内调用（模型测试等）时收集每条 attempt 的用量日志，不依赖异步落库。
+func WithUsageCollector(ctx context.Context, fn func(storage.GatewayUsageLog)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, usageCollectorKey{}, fn)
+}
+
+// usageCollectorFromContext 读取进程内用量采集回调。
+func usageCollectorFromContext(ctx context.Context) func(storage.GatewayUsageLog) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(usageCollectorKey{}).(func(storage.GatewayUsageLog))
+	return fn
+}
+
 // Authenticate 鉴权并返回 AuthResult。
 func (rt *Runtime) Authenticate(c *gin.Context) (*AuthResult, error) {
 	var key *storage.GatewayKey

@@ -98,6 +98,7 @@ func (rt *Runtime) readRelayBody(req *relayRequest) *gatewayError {
 		req.model = requestModel(req.contentType, body)
 	}
 	// 模型名后缀 model(high) / model(16384)：剥掉后再做路由匹配、映射与计价，后缀作为最高优先级的推理意图
+	req.rawModel = req.model
 	req.reasoningIntent = req.in.ReasoningIntent
 	if base, intent := protocol.ParseReasoningSuffix(req.model); intent.IsSet() {
 		req.model, req.reasoningIntent = base, intent
@@ -113,6 +114,8 @@ func (rt *Runtime) readRelayBody(req *relayRequest) *gatewayError {
 	}
 
 	req.body = body
+	// 在协议转换前从原始入站 body 解析显式推理意图，避免转换器改写后丢失。
+	req.bodyReasoningIntent = protocol.RequestIntent(kind, body)
 	req.stream = facts.stream
 	if req.in.Stream != nil {
 		req.stream = *req.in.Stream
@@ -133,7 +136,6 @@ func (rt *Runtime) prepareRelayRoutes(req *relayRequest) *gatewayError {
 	}
 	req.groupMapping = cachedModelMapping(req.group.ModelMappingJSON)
 	groupMappedModel, _ := ResolveModel(req.model, req.groupMapping)
-	groupMappedModel, _ = protocol.ParseReasoningSuffix(groupMappedModel)
 	// 转发模型：只留下接这个模型的路由（同 new-api 渠道的模型列表）
 	if routes = filterRoutesForModel(routes, req.model, groupMappedModel); len(routes) == 0 {
 		return newGatewayError(http.StatusNotFound, "invalid_request_error", fmt.Sprintf("model %q is not available: no route in this group forwards it", req.model))

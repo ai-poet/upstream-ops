@@ -50,6 +50,7 @@ type defaultPriceEntry struct {
 	LongContextInputTokenThreshold      *int     `json:"long_context_input_token_threshold"`
 	LongContextInputCostMultiplier      *float64 `json:"long_context_input_cost_multiplier"`
 	LongContextOutputCostMultiplier     *float64 `json:"long_context_output_cost_multiplier"`
+	OutputCostPerReasoningToken         *float64 `json:"output_cost_per_reasoning_token"`
 	ReasoningPricePerToken              *float64 `json:"reasoning_price_per_token"`
 	// TieredPricing 按输入长度分档的价格（LiteLLM 里部分国产模型只有这个，没有顶层单价）
 	TieredPricing []tieredPriceEntry `json:"tiered_pricing"`
@@ -159,7 +160,8 @@ func (c *Catalog) loadDefaults(body []byte) error {
 		}
 		// 没有 token 或按图价格的条目跳过。仅有图片价的模型仍需保留，
 		// 但 Resolve 的 token 路径不会把它当成 token 价使用。
-		if e.InputCostPerToken == nil && e.OutputCostPerToken == nil && e.OutputCostPerImage == nil {
+		if e.InputCostPerToken == nil && e.OutputCostPerToken == nil && e.OutputCostPerImage == nil &&
+			e.ReasoningPricePerToken == nil && e.OutputCostPerReasoningToken == nil {
 			continue
 		}
 		p := ModelPricing{BillingMode: normalizeBillingMode(e.Mode), FirstTierUpTo: firstTierUpTo}
@@ -210,6 +212,8 @@ func (c *Catalog) loadDefaults(body []byte) error {
 		}
 		if e.ReasoningPricePerToken != nil {
 			p.ReasoningPricePerToken = *e.ReasoningPricePerToken
+		} else if e.OutputCostPerReasoningToken != nil {
+			p.ReasoningPricePerToken = *e.OutputCostPerReasoningToken
 		}
 		// 价目表多用 *_above_XXXk_tokens 写长上下文价；条目里写了任一 long_context_* 字段（含显式 0）时以它为准
 		if e.LongContextInputTokenThreshold == nil && e.LongContextInputCostMultiplier == nil && e.LongContextOutputCostMultiplier == nil {

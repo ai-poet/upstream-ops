@@ -217,7 +217,7 @@ func collectDebugHeaderPairs(h http.Header, maxValueRunes int) []debugHeaderPair
 
 func isSensitiveHeader(canonical string) bool {
 	switch strings.ToLower(canonical) {
-	case "authorization", "cookie", "set-cookie", "x-api-key", "api-key", "proxy-authorization":
+	case "authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization":
 		return true
 	default:
 		return false

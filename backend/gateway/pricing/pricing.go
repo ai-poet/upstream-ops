@@ -11,13 +11,14 @@ const (
 )
 
 // ContextPriceTier 上下文长度分档的绝对单价：输入上下文（输入 + 缓存读写）超过 AboveInputTokens 时，
-// 整次请求按本档计价；某项为 0 表示按输入单价的同比例放大。
+// 整次请求按本档计价；某项为 0 表示按输入单价（推理按输出单价）的同比例放大。
 type ContextPriceTier struct {
 	AboveInputTokens           int
 	InputPricePerToken         float64
 	OutputPricePerToken        float64
 	CacheReadPricePerToken     float64
 	CacheCreationPricePerToken float64
+	ReasoningPricePerToken     float64
 }
 
 // ModelPricing per-token USD 单价。
@@ -84,5 +85,6 @@ type Tier struct {
 // HasTokenPrice 是否具备 token 计费单价（对齐 sub2api TokenPricingAbsent 语义）。
 func (p ModelPricing) HasTokenPrice() bool {
 	return p.InputPricePerToken > 0 || p.OutputPricePerToken > 0 ||
-		p.CacheCreationPricePerToken > 0 || p.CacheReadPricePerToken > 0
+		p.CacheCreationPricePerToken > 0 || p.CacheReadPricePerToken > 0 ||
+		p.ReasoningPricePerToken > 0
 }

@@ -30,15 +30,17 @@ type relayRequest struct {
 	key   *storage.GatewayKey
 	group *storage.GatewayGroup
 
-	body            []byte // 已注入系统提示词、应用服务等级规则
-	contentType     string
-	model           string                   // 客户端请求的模型（已剥离推理后缀）
-	reasoningIntent protocol.ReasoningIntent // 模型名后缀带来的高优先级推理意图
-	stream          bool
-	serviceTier     string
-	reasoningEffort string
-	thinkingEnabled bool
-	billing         pricing.BillingInput
+	body                []byte // 已注入系统提示词、应用服务等级规则
+	contentType         string
+	rawModel            string                   // 客户端原始模型名（剥离后缀前，供 multipart 改写判断）
+	model               string                   // 客户端请求的模型（已剥离推理后缀）
+	reasoningIntent     protocol.ReasoningIntent // 客户端模型名后缀带来的高优先级推理意图
+	bodyReasoningIntent protocol.ReasoningIntent // 转换前从原始入站 body 解析出的显式推理意图
+	stream              bool
+	serviceTier         string
+	reasoningEffort     string
+	thinkingEnabled     bool
+	billing             pricing.BillingInput
 
 	// sessionKey 会话标识（哈希，空表示认不出），用于会话粘性
 	sessionKey        string
@@ -102,7 +104,7 @@ type routeChoice struct {
 	stripThinking bool
 }
 
-// newRouteChoice 按组与路由的模型映射算出上游模型。
+// newRouteChoice 按组与路由的模型映射算出上游模型（每层映射自动剥离推理后缀）。
 func newRouteChoice(req *relayRequest, cand ScoredRoute) *routeChoice {
 	choice := &routeChoice{
 		route:           cand.Route,
@@ -110,13 +112,14 @@ func newRouteChoice(req *relayRequest, cand ScoredRoute) *routeChoice {
 		billingRate:     cand.BillingRate,
 		reasoningIntent: req.reasoningIntent,
 	}
-	choice.upstreamModel, choice.chain = ResolveModel(req.model, cachedModelMapping(cand.Route.ModelMappingJSON), req.groupMapping)
+	var mappedIntent protocol.ReasoningIntent
+	choice.upstreamModel, choice.chain, mappedIntent = ResolveModelWithIntent(req.model, cachedModelMapping(cand.Route.ModelMappingJSON), req.groupMapping)
 	if choice.upstreamModel == "" {
 		choice.upstreamModel = req.model
 	}
 	// 映射目标也可以带后缀（如 claude-opus-4-6(high)），优先于客户端后缀
-	if base, intent := protocol.ParseReasoningSuffix(choice.upstreamModel); intent.IsSet() {
-		choice.upstreamModel, choice.reasoningIntent = base, intent
+	if mappedIntent.IsSet() {
+		choice.reasoningIntent = mappedIntent
 	}
 	return choice
 }

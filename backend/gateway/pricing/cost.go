@@ -127,6 +127,7 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 
 	inPrice, outPrice := p.InputPricePerToken, p.OutputPricePerToken
 	cacheCreatePrice, cacheReadPrice := p.CacheCreationPricePerToken, p.CacheReadPricePerToken
+	reasoningPrice := p.ReasoningPricePerToken
 	tierMultiplier := 1.0
 	if strings.EqualFold(strings.TrimSpace(serviceTier), "priority") &&
 		(p.InputPricePerTokenPriority > 0 || p.OutputPricePerTokenPriority > 0 ||
@@ -135,6 +136,9 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 			inPrice = p.InputPricePerTokenPriority
 		}
 		if p.OutputPricePerTokenPriority > 0 {
+			if p.OutputPricePerToken > 0 && reasoningPrice > 0 {
+				reasoningPrice *= p.OutputPricePerTokenPriority / p.OutputPricePerToken
+			}
 			outPrice = p.OutputPricePerTokenPriority
 		}
 		if p.CacheCreationPricePerTokenPriority > 0 {
@@ -161,12 +165,20 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 		(p.LongContextInputMultiplier > 1 || p.LongContextOutputMultiplier > 1)
 	cacheMultiplier := 1.0
 	if tier, ok := p.contextTierFor(contextTokens); ok {
-		// 绝对价分档按「档价 / 基础价」的比例作用到当前单价上，priority 专属价同样适用。
+		// 绝对价分档：基础价 > 0 时按「档价 / 基础价」比例作用到当前单价（保留 priority 专属价比例）；
+		// 基础价 == 0 且档价 > 0 时直接采用档价（简化处理，避免 0 * ratio 丢弃分档价格）。
 		inRatio := priceRatio(tier.InputPricePerToken, p.InputPricePerToken, 1)
-		inPrice *= inRatio
-		outPrice *= priceRatio(tier.OutputPricePerToken, p.OutputPricePerToken, inRatio)
-		cacheReadPrice *= priceRatio(tier.CacheReadPricePerToken, p.CacheReadPricePerToken, inRatio)
-		cacheMultiplier = priceRatio(tier.CacheCreationPricePerToken, p.CacheCreationPricePerToken, inRatio)
+		outRatio := priceRatio(tier.OutputPricePerToken, p.OutputPricePerToken, inRatio)
+		inPrice = applyContextTierPrice(inPrice, p.InputPricePerToken, tier.InputPricePerToken, 1)
+		outPrice = applyContextTierPrice(outPrice, p.OutputPricePerToken, tier.OutputPricePerToken, inRatio)
+		cacheReadPrice = applyContextTierPrice(cacheReadPrice, p.CacheReadPricePerToken, tier.CacheReadPricePerToken, inRatio)
+		if tier.CacheCreationPricePerToken > 0 && p.CacheCreationPricePerToken == 0 {
+			cacheCreatePrice = tier.CacheCreationPricePerToken
+			cacheMultiplier = 1
+		} else {
+			cacheMultiplier = priceRatio(tier.CacheCreationPricePerToken, p.CacheCreationPricePerToken, inRatio)
+		}
+		reasoningPrice = applyContextTierPrice(reasoningPrice, p.ReasoningPricePerToken, tier.ReasoningPricePerToken, outRatio)
 	} else if longContext {
 		if p.LongContextInputMultiplier > 0 {
 			inPrice *= p.LongContextInputMultiplier
@@ -175,6 +187,7 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 		}
 		if p.LongContextOutputMultiplier > 0 {
 			outPrice *= p.LongContextOutputMultiplier
+			reasoningPrice *= p.LongContextOutputMultiplier
 		}
 	}
 
@@ -185,13 +198,11 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 	}
 	in := float64(tokens.InputTokens) * inPrice
 	out := float64(textOutputTokens) * outPrice
-	// 推理单价与输出价不同（如 sonar-deep-research）时，推理 token 从文本输出中拆出单独计价。
-	if p.ReasoningPricePerToken > 0 && p.OutputPricePerToken > 0 && tokens.ReasoningTokens > 0 {
-		reasoningPrice := p.ReasoningPricePerToken * outPrice / p.OutputPricePerToken
-		if reasoningPrice != outPrice {
-			reasoning := min(tokens.ReasoningTokens, textOutputTokens)
-			out = float64(textOutputTokens-reasoning)*outPrice + float64(reasoning)*reasoningPrice
-		}
+	// 推理单价与输出价不同（含输出价为 0 但推理价 > 0 的情形）时，从文本输出中拆出推理 token 单独计价；
+	// 下方统一乘以 tierMultiplier * effortMultiplier。
+	if reasoningPrice > 0 && tokens.ReasoningTokens > 0 && reasoningPrice != outPrice {
+		reasoning := min(tokens.ReasoningTokens, textOutputTokens)
+		out = float64(textOutputTokens-reasoning)*outPrice + float64(reasoning)*reasoningPrice
 	}
 	imgPrice := p.ImageOutputPricePerToken
 	if imgPrice <= 0 {
@@ -272,6 +283,19 @@ func priceRatio(tierPrice, basePrice, fallback float64) float64 {
 		return tierPrice / basePrice
 	}
 	return fallback
+}
+
+// applyContextTierPrice 把分档绝对价应用到当前单价（可能已含 priority 专属价）：
+// 档价 > 0 且基础价 > 0 时按「档价 / 基础价」缩放以保留 priority 比例；
+// 基础价为 0 且档价 > 0 时直接采用档价；档价为 0 时回退 fallbackRatio。
+func applyContextTierPrice(current, base, tierPrice, fallbackRatio float64) float64 {
+	if tierPrice > 0 {
+		if base > 0 {
+			return current * (tierPrice / base)
+		}
+		return tierPrice
+	}
+	return current * fallbackRatio
 }
 
 func fixedCost(total, rate float64, mode BillingMode) CostBreakdown {
@@ -421,7 +445,7 @@ func normalizeVideoDuration(seconds int) int {
 }
 
 // cacheCreationCost 缓存写入费用：OpenAI 30m/12h 拆分（两桶互斥且合计等于总写入）优先，
-// 其次 Anthropic 5m/1h，最后按总写入 × 普通写入价。
+// 其次 Anthropic 5m/1h（显式正数 1h 价即使低于普通写入价也采用），最后按总写入 × 普通写入价。
 func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplier float64) float64 {
 	if a, b := tokens.CacheCreation30mTokens, tokens.CacheCreation12hTokens; tokens.CacheCreationTokens > 0 &&
 		a >= 0 && b >= 0 && a+b == tokens.CacheCreationTokens && b > 0 {
@@ -431,12 +455,21 @@ func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplie
 		}
 		return (float64(a)*price5m + float64(b)*long) * multiplier
 	}
-	if price1h <= price5m || price1h <= 0 {
-		return float64(tokens.CacheCreationTokens) * price5m * multiplier
+	if price1h > 0 && tokens.CacheCreation1hTokens > 0 {
+		total := tokens.CacheCreationTokens
+		var tokens5m, tokens1h int
+		switch {
+		case total <= 0:
+			tokens5m = max(tokens.CacheCreation5mTokens, 0)
+			tokens1h = tokens.CacheCreation1hTokens
+		case tokens.CacheCreation5mTokens >= 0 && tokens.CacheCreation5mTokens+tokens.CacheCreation1hTokens == total:
+			tokens5m = tokens.CacheCreation5mTokens
+			tokens1h = tokens.CacheCreation1hTokens
+		default:
+			tokens1h = min(tokens.CacheCreation1hTokens, total)
+			tokens5m = total - tokens1h
+		}
+		return (float64(tokens5m)*price5m + float64(tokens1h)*price1h) * multiplier
 	}
-	if tokens.CacheCreation5mTokens == 0 && tokens.CacheCreation1hTokens == 0 {
-		return float64(tokens.CacheCreationTokens) * price5m * multiplier
-	}
-	return (float64(tokens.CacheCreation5mTokens)*price5m +
-		float64(tokens.CacheCreation1hTokens)*price1h) * multiplier
+	return float64(tokens.CacheCreationTokens) * price5m * multiplier
 }

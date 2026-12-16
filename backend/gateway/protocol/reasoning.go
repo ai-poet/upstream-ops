@@ -49,7 +49,7 @@ func NormalizeReasoningLevel(raw string) string {
 	switch v {
 	case "none", "auto":
 		return v
-	case "extrahigh", "x-high":
+	case "extrahigh", "x-high", "x_high":
 		return "xhigh"
 	}
 	if _, ok := reasoningLevelBudgets[v]; ok {
@@ -165,6 +165,111 @@ func (i ReasoningIntent) AnthropicBudget(maxTokens int) (int, bool) {
 		return 0, false
 	}
 	return budget, true
+}
+
+// EffectiveReasoningLabel 返回按目标协议实际渲染后的推理档位标签（用于用量展示、计费倍率与模型测试回读）。
+//   - Anthropic：ModeNone 返回 "none"；AnthropicBudget(maxTokens) 成功返回 BudgetToLevel(budget)；
+//     无法容纳 thinking（如 max_tokens 过小）返回 ""。
+//   - OpenAI Chat / Responses：返回 intent.OpenAIEffort()（max→xhigh、auto→""、none/minimal 保留）。
+//   - Gemini：返回 intent.Label()（按同一套 BudgetToLevel / Label 体系）。
+func EffectiveReasoningLabel(kind Kind, intent ReasoningIntent, maxTokens int) string {
+	if !intent.IsSet() {
+		return ""
+	}
+	switch NormalizeKind(kind) {
+	case KindAnthropic:
+		if intent.Mode == ReasoningNone {
+			return "none"
+		}
+		if budget, ok := intent.AnthropicBudget(maxTokens); ok {
+			return BudgetToLevel(budget)
+		}
+		return ""
+	case KindOpenAI, KindOpenAIChat, KindOpenAIResponses:
+		return intent.OpenAIEffort()
+	case KindGemini:
+		return intent.Label()
+	default:
+		return intent.Label()
+	}
+}
+
+// RequestIntent 按入站协议从原始 JSON 请求体中读取显式指定的推理意图；未显式指定或非法 JSON 返回 Unset。
+func RequestIntent(kind Kind, body []byte) ReasoningIntent {
+	if len(body) == 0 {
+		return ReasoningIntent{}
+	}
+	var in map[string]any
+	if err := json.Unmarshal(body, &in); err != nil || in == nil {
+		return ReasoningIntent{}
+	}
+	switch NormalizeKind(kind) {
+	case KindOpenAI, KindOpenAIChat:
+		return OpenAIChatRequestIntent(in)
+	case KindOpenAIResponses:
+		return ResponsesRequestIntent(in)
+	case KindAnthropic:
+		return AnthropicRequestIntent(in)
+	case KindGemini:
+		return GeminiRequestIntent(in)
+	default:
+		return ReasoningIntent{}
+	}
+}
+
+// StripRequestReasoning 去掉入站请求体里的顶层推理参数，供跨协议转换前剥离，
+// 避免转换器提前改写 max_tokens 或丢弃 temperature / top_p，再由 ApplyReasoningIntentForModel 统一渲染。
+func StripRequestReasoning(kind Kind, body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	changed := false
+	del := func(m map[string]any, key string) {
+		if _, ok := m[key]; ok {
+			delete(m, key)
+			changed = true
+		}
+	}
+	switch NormalizeKind(kind) {
+	case KindOpenAI, KindOpenAIChat:
+		del(obj, "reasoning_effort")
+		del(obj, "reasoning")
+		del(obj, "thinking")
+	case KindOpenAIResponses:
+		del(obj, "reasoning")
+	case KindAnthropic:
+		del(obj, "thinking")
+		if oc, ok := obj["output_config"].(map[string]any); ok {
+			if _, has := oc["effort"]; has {
+				delete(oc, "effort")
+				changed = true
+				if len(oc) == 0 {
+					delete(obj, "output_config")
+				}
+			}
+		}
+	case KindGemini:
+		for _, gcKey := range []string{"generationConfig", "generation_config"} {
+			if gc, ok := obj[gcKey].(map[string]any); ok {
+				del(gc, "thinkingConfig")
+				del(gc, "thinking_config")
+			}
+		}
+	default:
+		return body
+	}
+	if !changed {
+		return body
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // OpenAIChatRequestIntent 读取 Chat Completions 的 reasoning_effort。

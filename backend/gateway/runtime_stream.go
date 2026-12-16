@@ -127,10 +127,21 @@ func (rt *Runtime) forwardStreamPlan(ctx context.Context, c *gin.Context, call u
 	if c != nil && c.Request != nil && c.Request.Context() != nil {
 		clientCtx = c.Request.Context()
 	}
-	// 剥离客户端取消：否则 client disconnect 会连带取消 upstream body，usage 永远为 0
+	_, internal := internalGatewayKeyID(clientCtx)
+	if !internal {
+		_, internal = internalGatewayKeyID(ctx)
+	}
+	// 外部请求剥离客户端取消：否则 client disconnect 会连带取消 upstream body，usage 永远为 0；
+	// 进程内鉴权请求（模型测试等）不剥离取消，超时/取消时立刻终止上游并退出流循环。
 	upBase := context.Background()
 	if ctx != nil {
-		upBase = context.WithoutCancel(ctx)
+		if internal {
+			upBase = ctx
+		} else {
+			upBase = context.WithoutCancel(ctx)
+		}
+	} else if internal {
+		upBase = clientCtx
 	}
 	gwCfg := rt.gatewayRuntime()
 	// 转发超时只管到收到第一段上游数据为止：之后由「数据间隔」超时兜底（streamIdleTimeout），
@@ -206,6 +217,7 @@ func (rt *Runtime) forwardStreamPlan(ctx context.Context, c *gin.Context, call u
 				forwardDeadline.Stop()
 			}
 		},
+		hardCancel: internal,
 	}
 	// 非 2xx：整包读错误体，不 commit，供 retry/failover（错误体不受首字超时约束）
 	if s.result.Status < 200 || s.result.Status >= 300 {
@@ -225,7 +237,7 @@ func (rt *Runtime) forwardStreamPlan(ctx context.Context, c *gin.Context, call u
 		return s.relayBuffered(resp.Body)
 	}
 	result := s.relayIncremental(upCtx, clientCtx, resp.Body)
-	if s.sawTerminal {
+	if s.sawTerminal && (!internal || upCtx.Err() == nil) {
 		drainUntilEOF = s.readerExit
 	}
 	return result

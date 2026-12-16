@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -56,28 +57,43 @@ func (m ModelMap) Resolve(requested string) (upstream string, mapped bool) {
 	return upstream, false
 }
 
-// ResolveModel 按多层映射把客户端模型名解析为上游模型名。
-// 优先精确匹配，其次 "*" 通配；无映射时返回原名。
-// chain 记录 "A->B" 便于 usage 展示。
-func ResolveModel(requested string, maps ...map[string]string) (upstream string, chain string) {
-	upstream = strings.TrimSpace(requested)
-	if upstream == "" {
-		return "", ""
+// ResolveModelWithIntent 按多层映射把客户端模型名解析为上游模型名，每完成一层映射即解析并剥离推理后缀，
+// 避免 A→B(high)、B→C 时第二层拿 B(high) 匹配失败。
+// 若多层映射中出现后缀，后一层映射目标后缀覆盖前一层；chain 保留完整映射过程（如 "A->B(high)->C"）便于展示。
+func ResolveModelWithIntent(requested string, maps ...map[string]string) (upstream string, chain string, intent protocol.ReasoningIntent) {
+	raw := strings.TrimSpace(requested)
+	if raw == "" {
+		return "", "", protocol.ReasoningIntent{}
 	}
-	current := upstream
-	parts := []string{current}
+	current, parsed := protocol.ParseReasoningSuffix(raw)
+	if parsed.IsSet() {
+		intent = parsed
+	}
+	parts := []string{raw}
 	for _, m := range maps {
 		next, ok := ModelMap(m).Resolve(current)
 		if !ok {
 			continue
 		}
-		current = next
-		parts = append(parts, current)
+		parts = append(parts, next)
+		nextBase, nextIntent := protocol.ParseReasoningSuffix(next)
+		if nextIntent.IsSet() {
+			intent = nextIntent
+		}
+		current = nextBase
 	}
 	if len(parts) == 1 {
-		return current, ""
+		return current, "", intent
 	}
-	return current, strings.Join(parts, "->")
+	return current, strings.Join(parts, "->"), intent
+}
+
+// ResolveModel 按多层映射把客户端模型名解析为上游模型名（每层自动剥离推理后缀）。
+// 优先精确匹配，其次 "*" 通配；无映射时返回剥离后缀后的原名。
+// chain 记录 "A->B" 便于 usage 展示。
+func ResolveModel(requested string, maps ...map[string]string) (upstream string, chain string) {
+	upstream, chain, _ = ResolveModelWithIntent(requested, maps...)
+	return upstream, chain
 }
 
 // RewriteModelInBody 若 body 是 JSON 对象则改写 model 字段（原地替换，不重新编码整个 body）。

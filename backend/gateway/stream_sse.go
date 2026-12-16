@@ -45,6 +45,14 @@ func sseEventHasPayload(lines []string) bool {
 	return false
 }
 
+// sseEventHasDataPayload 判断 SSE 事件是否包含非空且非 [DONE] 的 data 载荷（用于首字与 commit 判定）。
+// 纯注释（:PING）、控制字段（event:/id:/retry:）、空 data: 以及仅 data: [DONE] 均不算有效载荷。
+func sseEventHasDataPayload(lines []string) bool {
+	_, data := parseSSEEventLines(lines)
+	data = strings.TrimSpace(data)
+	return data != "" && data != "[DONE]"
+}
+
 func sseFieldLine(trimmed string) bool {
 	return strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") ||
 		strings.HasPrefix(trimmed, "id:") || strings.HasPrefix(trimmed, "retry:")
@@ -335,7 +343,13 @@ func mergeStreamUsage(dst *pricing.UsageTokens, data string, kind protocolKind) 
 	}
 	var u pricing.UsageTokens
 	if protocol.NormalizeKind(kind) == protocol.KindGemini {
-		u = ParseGeminiUsage([]byte(data))
+		// 真流式 Gemini 用量由 streamRelay.geminiUsage 按原始字段跨帧累计（避免派生桶逐帧合并失真）；
+		// 此处仅作单帧直调兜底。
+		var acc GeminiUsageAccumulator
+		if acc.MergeFrame([]byte(data)) {
+			*dst = acc.ToUsageTokens()
+		}
+		return
 	} else if protocol.NormalizeKind(kind) == protocol.KindAnthropic {
 		u = ParseAnthropicUsage([]byte(data))
 		// Anthropic SSE 中 usage 常嵌在 message_start / message_delta
@@ -364,6 +378,11 @@ func mergeStreamUsage(dst *pricing.UsageTokens, data string, kind protocolKind) 
 
 func finalizeStreamTokens(live pricing.UsageTokens, raw []byte, kind protocolKind) pricing.UsageTokens {
 	if usageNonEmpty(live) {
+		// Gemini 的 live 计数由 GeminiUsageAccumulator 跨全流原始字段一次性换算，
+		// 不能再用有容量上限的 usageBuf 回填（中间帧被截断时 fallback 会把 0 的派生 input 错写成旧值）。
+		if protocol.NormalizeKind(kind) == protocol.KindGemini {
+			return live
+		}
 		// 再用整包兜底补 cache 等字段
 		if len(raw) > 0 {
 			fallback := parseUsageByKind(raw, true, kind)

@@ -185,3 +185,64 @@ func TestConvertersUseUnifiedReasoning(t *testing.T) {
 		t.Fatalf("reasoning_effort = %v", e)
 	}
 }
+
+func TestRequestIntentAndEffectiveReasoningLabel(t *testing.T) {
+	if got := RequestIntent(KindOpenAIChat, []byte(`{"reasoning_effort":"none"}`)); got.Mode != ReasoningNone {
+		t.Fatalf("chat none = %+v", got)
+	}
+	if got := RequestIntent(KindOpenAIResponses, []byte(`{"reasoning":{"effort":"x_high"}}`)); got != (ReasoningIntent{Mode: ReasoningLevel, Level: "xhigh"}) {
+		t.Fatalf("responses x_high = %+v", got)
+	}
+	if got := RequestIntent(KindAnthropic, []byte(`{"thinking":{"type":"enabled","budget_tokens":16384}}`)); got != (ReasoningIntent{Mode: ReasoningBudget, Budget: 16384}) {
+		t.Fatalf("anthropic budget = %+v", got)
+	}
+	if got := RequestIntent(KindAnthropic, []byte(`{"thinking":{"type":"adaptive"}}`)); got != (ReasoningIntent{Mode: ReasoningLevel, Level: "high"}) {
+		t.Fatalf("anthropic adaptive = %+v", got)
+	}
+	if got := RequestIntent(KindAnthropic, []byte(`{"thinking":{"type":"disabled"}}`)); got.Mode != ReasoningNone {
+		t.Fatalf("anthropic disabled = %+v", got)
+	}
+	if got := RequestIntent(KindGemini, []byte(`{"generation_config":{"thinking_config":{"thinking_budget":8192}}}`)); got != (ReasoningIntent{Mode: ReasoningBudget, Budget: 8192}) {
+		t.Fatalf("gemini snake_case = %+v", got)
+	}
+	if got := RequestIntent(KindOpenAIChat, []byte(`{"model":"gpt-4o"}`)); got.IsSet() {
+		t.Fatalf("unset expected, got %+v", got)
+	}
+
+	// HasExplicitReasoning 兼容 Gemini snake_case
+	if !HasExplicitReasoning(KindGemini, []byte(`{"generation_config":{"thinking_config":{"thinking_budget":0}}}`)) {
+		t.Fatal("gemini snake_case thinking_budget=0 must be explicit")
+	}
+	if HasExplicitReasoning(KindGemini, []byte(`{"generation_config":{"thinking_config":null}}`)) {
+		t.Fatal("gemini snake_case null thinking_config must not be explicit")
+	}
+
+	// EffectiveReasoningLabel
+	if got := EffectiveReasoningLabel(KindAnthropic, ReasoningIntent{Mode: ReasoningBudget, Budget: 16384}, 32000); got != "high" {
+		t.Fatalf("anthropic 16384 = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindAnthropic, ReasoningIntent{Mode: ReasoningLevel, Level: "high"}, 1024); got != "" {
+		t.Fatalf("anthropic tight max_tokens = %q, want empty", got)
+	}
+	if got := EffectiveReasoningLabel(KindAnthropic, ReasoningIntent{Mode: ReasoningLevel, Level: "minimal"}, 32000); got != "low" {
+		t.Fatalf("anthropic minimal -> min 1024 = %q, want low", got)
+	}
+	if got := EffectiveReasoningLabel(KindAnthropic, ReasoningIntent{Mode: ReasoningNone}, 1024); got != "none" {
+		t.Fatalf("anthropic none = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindOpenAIChat, ReasoningIntent{Mode: ReasoningLevel, Level: "max"}, 0); got != "xhigh" {
+		t.Fatalf("openai max = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindOpenAIResponses, ReasoningIntent{Mode: ReasoningNone}, 0); got != "none" {
+		t.Fatalf("openai none = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindOpenAIChat, ReasoningIntent{Mode: ReasoningLevel, Level: "minimal"}, 0); got != "minimal" {
+		t.Fatalf("openai minimal = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindOpenAIChat, ReasoningIntent{Mode: ReasoningAuto}, 0); got != "" {
+		t.Fatalf("openai auto = %q", got)
+	}
+	if got := EffectiveReasoningLabel(KindGemini, ReasoningIntent{Mode: ReasoningBudget, Budget: 8192}, 0); got != "medium" {
+		t.Fatalf("gemini 8192 = %q", got)
+	}
+}

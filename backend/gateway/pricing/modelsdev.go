@@ -42,6 +42,7 @@ type modelsDevTier struct {
 	Output     *float64 `json:"output,omitempty"`
 	CacheRead  *float64 `json:"cache_read,omitempty"`
 	CacheWrite *float64 `json:"cache_write,omitempty"`
+	Reasoning  *float64 `json:"reasoning,omitempty"`
 	Tier       struct {
 		Type string `json:"type"`
 		Size int    `json:"size"`
@@ -158,6 +159,7 @@ func modelsDevPricing(provider, name string, cost *modelsDevCost) ModelPricing {
 			OutputPricePerToken:        perToken(t.Output),
 			CacheReadPricePerToken:     perToken(t.CacheRead),
 			CacheCreationPricePerToken: perToken(t.CacheWrite),
+			ReasoningPricePerToken:     perToken(t.Reasoning),
 		})
 	}
 	sort.Slice(p.ContextTiers, func(i, j int) bool {
@@ -303,6 +305,7 @@ func fillMissingPricing(primary, extra ModelPricing) ModelPricing {
 	fill(&primary.CacheReadPricePerToken, extra.CacheReadPricePerToken)
 	fill(&primary.ImageInputPricePerToken, extra.ImageInputPricePerToken)
 	fill(&primary.ImageOutputPricePerToken, extra.ImageOutputPricePerToken)
+	fill(&primary.ReasoningPricePerToken, extra.ReasoningPricePerToken)
 	if len(primary.ContextTiers) == 0 && primary.LongContextInputThreshold == 0 && extra.LongContextInputThreshold > 0 {
 		primary.LongContextInputThreshold = extra.LongContextInputThreshold
 		primary.LongContextInputMultiplier = extra.LongContextInputMultiplier

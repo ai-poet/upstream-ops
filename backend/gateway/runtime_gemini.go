@@ -81,6 +81,7 @@ func (rt *Runtime) HandleGeminiCachedContents(c *gin.Context) {
 
 // handleGeminiCountTokens 依次问 Gemini 上游的 countTokens；都不行时按字符粗估。
 func (rt *Runtime) handleGeminiCountTokens(c *gin.Context, model string) {
+	model, _ = protocol.ParseReasoningSuffix(model)
 	auth, err := rt.Authenticate(c)
 	if err != nil {
 		writeError(c, protocol.KindGemini, authError(err.Error()))
@@ -97,7 +98,7 @@ func (rt *Runtime) handleGeminiCountTokens(c *gin.Context, model string) {
 	routes = filterRoutesForModel(routes, model, mapped)
 	groupsByChannel := rt.loadGroupsByChannel(c.Request.Context(), routes)
 	cands := orderCandidates(routes, groupsByChannel, auth.Group, time.Now(), nil, routePreferences{
-		ModelRouteIDs: rt.modelRouteIDs(auth.Group, routes, model),
+		ModelRouteIDs: rt.modelRouteIDs(auth.Group, routes, model, mapped),
 	})
 	for _, cand := range cands {
 		route := cand.Route

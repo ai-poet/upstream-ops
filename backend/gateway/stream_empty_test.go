@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
 
@@ -47,8 +48,14 @@ func TestForwardStream_EmptyStreamFailsWithoutCommit(t *testing.T) {
 	}{
 		{"passthrough chat ping", "relaykit", ": PING\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"passthrough chat empty", "relaykit", "", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough event ping only", "relaykit", "event: ping\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough id and retry only", "relaykit", "id: 1\nretry: 1000\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough empty data only", "relaykit", "data:\n\ndata:   \n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough done only", "relaykit", "data: [DONE]\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough mixed control and done no blankline", "relaykit", "event: ping\nid: 9\ndata: [DONE]", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"responses to anthropic relaykit", "relaykit", ": PING\n\n", protocol.KindAnthropic, protocol.KindOpenAIResponses, true},
 		{"responses to anthropic legacy", "legacy", ": PING\n\n", protocol.KindAnthropic, protocol.KindOpenAIResponses, true},
+		{"responses to anthropic done only", "relaykit", "event: ping\n\ndata: [DONE]\n\n", protocol.KindAnthropic, protocol.KindOpenAIResponses, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +65,9 @@ func TestForwardStream_EmptyStreamFailsWithoutCommit(t *testing.T) {
 			}
 			if !errors.Is(res.Err, errEmptyUpstreamStream) {
 				t.Fatalf("err = %v, want empty stream", res.Err)
+			}
+			if res.FirstTokenMS != nil {
+				t.Fatalf("empty stream must not record FirstTokenMS, got %v", *res.FirstTokenMS)
 			}
 		})
 	}
@@ -122,6 +132,9 @@ func TestRelayBuffered_EmptyAndJSONErrorDoNotCommit(t *testing.T) {
 			if !errors.Is(res.Err, errEmptyUpstreamStream) {
 				t.Fatalf("err = %v, want errEmptyUpstreamStream", res.Err)
 			}
+			if res.FirstTokenMS != nil {
+				t.Fatalf("buffered empty/error stream must not record FirstTokenMS, got %v", *res.FirstTokenMS)
+			}
 			if tc.wantContains != "" && !strings.Contains(res.Err.Error(), tc.wantContains) {
 				t.Fatalf("err = %v, want substring %q", res.Err, tc.wantContains)
 			}
@@ -183,4 +196,218 @@ func TestE2E_EmptyAndJSONError200StreamFailsOver(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSEEventHasDataPayload(t *testing.T) {
+	for _, empty := range [][]string{
+		nil,
+		{": PING"},
+		{"event: ping"},
+		{"id: 1", "retry: 3000"},
+		{"data:"},
+		{"data:   "},
+		{"data: [DONE]"},
+		{"event: ping", "data: [DONE]"},
+		{`{"error":{"message":"quota"}}`},
+	} {
+		if sseEventHasDataPayload(empty) {
+			t.Fatalf("expected false for %v", empty)
+		}
+	}
+	for _, valid := range [][]string{
+		{`data: {"x":1}`},
+		{"event: message_start", `data: {"type":"message_start"}`},
+		{"data:", `data: {"x":1}`},
+	} {
+		if !sseEventHasDataPayload(valid) {
+			t.Fatalf("expected true for %v", valid)
+		}
+	}
+}
+
+func TestE2E_PreOutputErrorAtEOFWithoutTrailingBlankLineFailsOver(t *testing.T) {
+	t.Run("anthropic pre-output error at EOF", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			// 故意不带尾部空行，靠 EOF 触发 pending 事件处理
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}")
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"+
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"+
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"+
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		})
+		h := newE2E(t, nil,
+			e2eRouteSpec{Upstream: upA, Protocol: "anthropic", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "anthropic", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/messages",
+			`{"model":"claude-sonnet-4-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"text":"ok"`) {
+			t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+		}
+		if aCalls.Load() == 0 || bCalls.Load() != 1 {
+			t.Fatalf("calls a=%d b=%d, want failover to b", aCalls.Load(), bCalls.Load())
+		}
+	})
+
+	t.Run("responses pre-output failed at EOF after held created", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n")
+			// EOF 前无空行
+			_, _ = io.WriteString(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded\"}}}")
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}\n\n"+
+					"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"+
+					"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n")
+		})
+		h := newE2E(t, nil,
+			e2eRouteSpec{Upstream: upA, Protocol: "openai_responses", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "openai_responses", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/responses",
+			`{"model":"gpt-5","stream":true,"input":"hi"}`, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"delta":"ok"`) {
+			t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+		}
+		if aCalls.Load() == 0 || bCalls.Load() != 1 {
+			t.Fatalf("calls a=%d b=%d, want failover to b", aCalls.Load(), bCalls.Load())
+		}
+	})
+}
+
+func TestEmptyStreamJSONErrorStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		want   int
+		wantOK bool
+	}{
+		{"explicit status_code", `{"error":{"status_code":503,"message":"down"}}`, 503, true},
+		{"explicit numeric status", `{"error":{"status":429,"message":"slow down"}}`, 429, true},
+		{"openai insufficient_quota", `{"error":{"message":"quota exhausted","type":"insufficient_quota"}}`, 429, true},
+		{"openai rate_limit", `{"error":{"message":"too many","code":"rate_limit_exceeded"}}`, 429, true},
+		{"openai auth", `{"error":{"message":"bad key","type":"authentication_error"}}`, 401, true},
+		{"openai permission", `{"error":{"message":"denied","type":"permission_error"}}`, 403, true},
+		{"openai invalid_request", `{"error":{"message":"bad param","type":"invalid_request_error"}}`, 400, true},
+		{"openai not_found", `{"error":{"message":"missing","type":"not_found_error"}}`, 404, true},
+		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 529, true},
+		{"gemini resource_exhausted", `{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}`, 429, true},
+		{"gemini array unauthenticated", `[{"error":{"message":"bad key","status":"UNAUTHENTICATED"}}]`, 401, true},
+		{"unknown error defaults 502", `{"error":{"message":"mystery","type":"server_mystery"}}`, 502, true},
+		{"non-error json", `{"ok":true}`, 0, false},
+		{"plain text", `service unavailable`, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := emptyStreamJSONErrorStatus([]byte(tc.body))
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("got (%d, %v), want (%d, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestE2E_EmptyStreamJSONErrorClassificationAndSanitization(t *testing.T) {
+	chatReq := `{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	goodChunk := "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+	t.Run("insufficient_quota classifies as account_balance 429 and switches route without transport retry", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("x-goog-api-key", "secret-key-should-redact")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"error":{"message":"quota exhausted","type":"insufficient_quota","raw_secret":"sk-leak"}}`)
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, goodChunk)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryCount = 2
+			g.FailoverEnabled = true
+			g.FailoverMax = 2
+		},
+			e2eRouteSpec{Upstream: upA, Protocol: "openai_chat", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "openai_chat", Weight: 1},
+		)
+		w := h.do(http.MethodPost, "/v1/chat/completions", chatReq, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"content":"ok"`) {
+			t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+		}
+		// account_balance 直接换路由，不应在 route A 上按 transport 重试多次
+		if aCalls.Load() != 1 || bCalls.Load() != 1 {
+			t.Fatalf("calls a=%d b=%d, want 1/1 (immediate switch, no transport retry)", aCalls.Load(), bCalls.Load())
+		}
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err != nil || len(page.Items) != 2 {
+			t.Fatalf("usage items=%d err=%v", len(page.Items), err)
+		}
+		// 找到失败的 attempt 1
+		var failLog storage.GatewayUsageLog
+		for _, it := range page.Items {
+			if it.Attempt == 1 {
+				failLog = it.GatewayUsageLog
+			}
+		}
+		if failLog.StatusCode != http.StatusTooManyRequests || failLog.ErrorType != "http" || failLog.FailoverReason != accountFailureReasonBalance {
+			t.Fatalf("attempt 1 log = status:%d type:%q reason:%q msg:%q", failLog.StatusCode, failLog.ErrorType, failLog.FailoverReason, failLog.ErrorMessage)
+		}
+		if strings.Contains(failLog.ErrorDetail, "sk-leak") || strings.Contains(failLog.ErrorDetail, "secret-key-should-redact") ||
+			strings.Contains(failLog.ErrorMessage, "sk-leak") {
+			t.Fatalf("sensitive data leaked into usage log: msg=%q detail=%q", failLog.ErrorMessage, failLog.ErrorDetail)
+		}
+	})
+
+	t.Run("invalid_request_error stops immediately with 400 and sanitized body", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"error":{"message":"invalid temperature","type":"invalid_request_error","debug_header":"Bearer sk-secret"}}`)
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			bCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, goodChunk)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryCount = 2
+			g.FailoverEnabled = true
+			g.FailoverOn4xx = false
+		},
+			e2eRouteSpec{Upstream: upA, Protocol: "openai_chat", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "openai_chat", Weight: 1},
+		)
+		w := h.do(http.MethodPost, "/v1/chat/completions", chatReq, nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%q, want 400", w.Code, w.Body.String())
+		}
+		if aCalls.Load() != 1 || bCalls.Load() != 0 {
+			t.Fatalf("calls a=%d b=%d, want 1/0 (failStop on 400)", aCalls.Load(), bCalls.Load())
+		}
+		if !strings.Contains(w.Body.String(), "invalid temperature") || strings.Contains(w.Body.String(), "sk-secret") {
+			t.Fatalf("client body = %q", w.Body.String())
+		}
+	})
 }

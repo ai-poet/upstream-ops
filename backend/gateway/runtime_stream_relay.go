@@ -31,6 +31,8 @@ type streamRelay struct {
 	result            streamAttemptResult
 	// stopForwardDeadline 收到第一段有效上游数据时调用：结束转发总超时（之后只看数据间隔）
 	stopForwardDeadline func()
+	// hardCancel 进程内鉴权请求（模型测试等）：context 取消/超时立即中止上游并退出流循环，不继续 drain
+	hardCancel bool
 
 	// 以下仅增量转发使用
 	clientKind, upKind protocolKind
@@ -53,6 +55,7 @@ type streamRelay struct {
 	usageBuf             boundedLineBuffer // 旁路保留上游原始 data 的头尾，结束时补算用量（见 stream_usage_buffer.go）
 	nonSSEText           bytes.Buffer      // commit 前收到的非 SSE 文本（如 200 + JSON 错误体）
 	tokens               pricing.UsageTokens
+	geminiUsage          GeminiUsageAccumulator // Gemini 跨帧原始用量累计器（结束时一次性转互斥桶）
 
 	// 客户端侧
 	geminiFinishSent bool // 数组模式下已写出带 finishReason 的元素（数组本身可能还没闭合）
@@ -103,7 +106,6 @@ func (s *streamRelay) relayBuffered(body io.Reader) streamAttemptResult {
 	}
 	var data []byte
 	if len(firstChunk) > 0 {
-		s.markFirstToken()
 		data = append(data, firstChunk...)
 	}
 	rest, readErr := io.ReadAll(body)
@@ -208,6 +210,9 @@ func (s *streamRelay) relayIncremental(upCtx, clientCtx context.Context, body io
 			if !s.result.Committed {
 				return s.onClientGoneBeforeCommit(clientCtx)
 			}
+			if s.hardCancel {
+				return s.onUpstreamCanceled(clientCtx)
+			}
 			// 已 commit：不 abort 上游，标记后继续主循环 drain，对齐 sub2api billing drain。
 			// 若已写出终端帧，结束时会清掉 client 标签（正常收尾关连接）。
 			s.result.ClientDisconnected = true
@@ -273,14 +278,27 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 		s.pendingLines = append(s.pendingLines, line)
 		return false
 	}
-	// 完整 SSE event 结束。commit 前的纯注释/ping 或非 SSE 文本（如 200 JSON 错误体）
-	// 不计入首字、不停首字计时器，否则上游 :PING 会误取消首字超时、或把错误体直接提交给客户端。
-	if !s.result.Committed && !sseEventHasPayload(s.pendingLines) {
-		appendNonSSEText(&s.nonSSEText, s.pendingLines)
-		s.pendingLines = s.pendingLines[:0]
+	if len(s.pendingLines) == 0 {
 		return false
 	}
-	// 有效事件：才算「有首字」
+	finished = s.handleCompletedEvent(s.pendingLines)
+	s.pendingLines = s.pendingLines[:0]
+	return finished
+}
+
+// handleCompletedEvent 处理一个完整的 SSE event（空行结束与 EOF 末尾 pending 事件共用）。
+// 返回 true 表示本次流式转发结束，s.result 已填充完毕。
+func (s *streamRelay) handleCompletedEvent(lines []string) (finished bool) {
+	if len(lines) == 0 {
+		return false
+	}
+	// commit 前的纯注释/ping、仅控制字段（event:/id:/retry:）、空 data:、仅 [DONE]
+	// 以及非 SSE 文本（如 200 JSON 错误体）都不计入首字、不停首字计时器、不触发 commit。
+	if !s.result.Committed && !sseEventHasDataPayload(lines) {
+		appendNonSSEText(&s.nonSSEText, lines)
+		return false
+	}
+	// 有效数据事件：才算「有首字」
 	if !s.sawUpstreamData {
 		s.sawUpstreamData = true
 		s.stopFirstTimer()
@@ -291,14 +309,13 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 			s.markFirstToken()
 		}
 	}
-	eventName, eventData := parseSSEEventLines(s.pendingLines)
+	eventName, eventData := parseSSEEventLines(lines)
 	// 首个可见输出之前上游在流里报错：可重试的记为本次尝试失败（走重试 / 换路由），客户端什么都没收到
 	if !s.result.Committed {
 		if status, body, ok := preOutputStreamFailure(eventName, eventData, s.upKind); ok {
 			s.sawTerminal = true
-			s.usageBuf.WriteLine(eventData)
-			mergeStreamUsage(&s.tokens, eventData, s.upKind)
-			s.pendingLines, s.held = s.pendingLines[:0], nil
+			s.recordStreamUsage(eventData)
+			s.held = nil
 			s.collectUsage()
 			s.result.Status, s.result.Body = status, body
 			return true
@@ -308,9 +325,10 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 	if terminal {
 		s.sawTerminal = true
 	}
-	// 写出失败已标记客户端断开，这里不用再处理
-	_ = s.processEvent(s.pendingLines, eventName, eventData)
-	s.pendingLines = s.pendingLines[:0]
+	// 写出失败已标记客户端断开，这里保留非断开错误
+	if err := s.processEvent(lines, eventName, eventData); err != nil && !s.result.ClientDisconnected {
+		s.result.StreamErr = err
+	}
 	if s.failOnConvertError() {
 		return true
 	}
@@ -337,15 +355,11 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 func (s *streamRelay) onUpstreamEOF() streamAttemptResult {
 	r := &s.result
 	if len(s.pendingLines) > 0 {
-		if !r.Committed && !sseEventHasPayload(s.pendingLines) {
-			appendNonSSEText(&s.nonSSEText, s.pendingLines)
-		} else {
-			eventName, eventData := parseSSEEventLines(s.pendingLines)
-			if err := s.processEvent(s.pendingLines, eventName, eventData); err != nil && !r.ClientDisconnected {
-				r.StreamErr = err
-			}
+		lines := s.pendingLines
+		s.pendingLines = nil
+		if s.handleCompletedEvent(lines) {
+			return *r
 		}
-		s.pendingLines = s.pendingLines[:0]
 	}
 	if s.failOnConvertError() {
 		return *r
@@ -379,7 +393,7 @@ func (s *streamRelay) onUpstreamEOF() streamAttemptResult {
 	}
 	// 已 commit：收尾转换（客户端已断则 writeFrames 会跳过写出）
 	s.closeConverters()
-	r.Tokens = finalizeStreamTokens(s.tokens, s.usageBuf.Bytes(), s.upKind)
+	r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	finalizeStreamClientDisconnect(r)
 	return *r
 }
@@ -396,7 +410,7 @@ func (s *streamRelay) onReadError(err error) streamAttemptResult {
 		return *r
 	}
 	// 已 commit：尽量落已收集 usage；中途 client 断开优先标记 client
-	r.Tokens = finalizeStreamTokens(s.tokens, s.usageBuf.Bytes(), s.upKind)
+	r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	if r.ClientDisconnected {
 		finalizeStreamClientDisconnect(r)
 		return *r
@@ -413,7 +427,7 @@ func (s *streamRelay) onReadError(err error) streamAttemptResult {
 	return *r
 }
 
-// onUpstreamCanceled 上游整体超时（ForwardTimeout）。
+// onUpstreamCanceled 上游整体超时（ForwardTimeout）或进程内请求被硬取消。
 func (s *streamRelay) onUpstreamCanceled(upCtx context.Context) streamAttemptResult {
 	r := &s.result
 	if !r.Committed {
@@ -421,7 +435,10 @@ func (s *streamRelay) onUpstreamCanceled(upCtx context.Context) streamAttemptRes
 		s.abort()
 		return *r
 	}
-	r.Tokens = finalizeStreamTokens(s.tokens, s.usageBuf.Bytes(), s.upKind)
+	if s.hardCancel {
+		s.abort()
+	}
+	r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	if r.ClientDisconnected {
 		// 客户端已断，上游超时：用已收集 usage 落库；若已交付终端帧则不当 client 失败
 		finalizeStreamClientDisconnect(r)
@@ -468,7 +485,7 @@ func (s *streamRelay) onUpstreamIdle() streamAttemptResult {
 	}
 	s.sendTerminalError("stream_timeout", msg)
 	r.StreamErr = errors.New(msg)
-	r.Tokens = finalizeStreamTokens(s.tokens, s.usageBuf.Bytes(), s.upKind)
+	r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	return *r
 }
 
@@ -508,10 +525,7 @@ func (s *streamRelay) processEvent(lines []string, eventName, data string) error
 		appendNonSSEText(&s.nonSSEText, lines)
 	}
 	// 旁路 usage：累积原始 data
-	if data != "" && data != "[DONE]" {
-		s.usageBuf.WriteLine(data)
-		mergeStreamUsage(&s.tokens, data, s.upKind)
-	}
+	s.recordStreamUsage(data)
 	if s.upKind == protocol.KindGemini && geminiChunkFinished(data) {
 		s.geminiUpstreamFinished = true
 	}
@@ -525,9 +539,9 @@ func (s *streamRelay) processEvent(lines []string, eventName, data string) error
 	if s.plan.HideUsageChunks && usageOnlyChunk(data) {
 		return nil
 	}
-	// 透传完整 event。commit 前丢弃纯注释/空事件，避免上游 :PING 过早
-	// 提交响应头后无法再 retry/failover，并污染 first_token 统计。
-	if !s.result.Committed && !sseEventHasPayload(lines) {
+	// 透传完整 event。commit 前丢弃无有效 data 载荷的事件（纯注释/控制字段/空 data/仅 [DONE]），
+	// 避免过早提交响应头后无法再 retry/failover，并污染 first_token 统计。
+	if !s.result.Committed && !sseEventHasDataPayload(lines) {
 		return nil
 	}
 	var b strings.Builder
@@ -662,10 +676,33 @@ func (s *streamRelay) closeConverters() {
 	}
 }
 
+// recordStreamUsage 旁路记录一条上游 SSE data 的用量；Gemini 走原始字段累计器，其它协议逐帧合并。
+func (s *streamRelay) recordStreamUsage(data string) {
+	if data == "" || data == "[DONE]" {
+		return
+	}
+	s.usageBuf.WriteLine(data)
+	if s.upKind == protocol.KindGemini {
+		s.geminiUsage.MergeFrame([]byte(data))
+		return
+	}
+	mergeStreamUsage(&s.tokens, data, s.upKind)
+}
+
+// currentUsageTokens 汇总当前流已收集的用量。Gemini 累计器有值时直接一次性输出互斥桶，
+// 不再用有界 usageBuf 覆盖。
+func (s *streamRelay) currentUsageTokens(raw []byte) pricing.UsageTokens {
+	if s.upKind == protocol.KindGemini && s.geminiUsage.HasUsage() {
+		s.tokens = s.geminiUsage.ToUsageTokens()
+		return s.tokens
+	}
+	return finalizeStreamTokens(s.tokens, raw, s.upKind)
+}
+
 // collectUsage 把旁路收集的上游原始 data 存进结果，并据此补算用量。
 func (s *streamRelay) collectUsage() {
 	s.result.Body = append([]byte(nil), s.usageBuf.Bytes()...)
-	s.result.Tokens = finalizeStreamTokens(s.tokens, s.result.Body, s.upKind)
+	s.result.Tokens = s.currentUsageTokens(s.result.Body)
 }
 
 func (s *streamRelay) stopFirstTimer() {

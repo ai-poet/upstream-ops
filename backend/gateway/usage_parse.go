@@ -223,29 +223,36 @@ func max0(n int) int {
 }
 
 func mapInt(m map[string]any, keys ...string) int {
+	v, _ := mapIntPresent(m, keys...)
+	return v
+}
+
+func mapIntPresent(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			switch n := v.(type) {
-			case float64:
-				return int(n)
-			case int:
-				return n
-			case int64:
-				return int(n)
-			case json.Number:
-				if i, err := n.Int64(); err == nil {
-					return int(i)
-				}
-			case string:
-				// 少数上游把数字当字符串
-				var f float64
-				if err := json.Unmarshal([]byte(n), &f); err == nil {
-					return int(f)
-				}
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case float64:
+			return int(n), true
+		case int:
+			return n, true
+		case int64:
+			return int(n), true
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return int(i), true
+			}
+		case string:
+			// 少数上游把数字当字符串
+			var f float64
+			if err := json.Unmarshal([]byte(n), &f); err == nil {
+				return int(f), true
 			}
 		}
 	}
-	return 0
+	return 0, false
 }
 
 func firstPositiveInt(m map[string]any, keys ...string) int {
@@ -584,112 +591,193 @@ func EnsureStreamUsageOption(body []byte, stream bool) []byte {
 	return out
 }
 
-type geminiRawUsage struct {
+// GeminiUsageAccumulator 按 Gemini usageMetadata 原始字段跨帧累计用量，
+// 结束时一次性换算为本 fork 的互斥桶约定，避免跨帧分散字段时重复扣缓存或漏算 reasoning。
+// 支持 camelCase / snake_case，以及后续帧用显式 0 覆盖旧值。
+type GeminiUsageAccumulator struct {
 	prompt            int
 	toolUsePrompt     int
 	cached            int
 	candidates        int
 	thoughts          int
 	imageOutputTokens int
+
+	hasPrompt        bool
+	hasToolUsePrompt bool
+	hasCached        bool
+	hasCandidates    bool
+	hasThoughts      bool
+	hasImageOutput   bool
+	seen             bool
 }
 
-func (g geminiRawUsage) nonEmpty() bool {
-	return g.prompt > 0 || g.toolUsePrompt > 0 || g.cached > 0 ||
-		g.candidates > 0 || g.thoughts > 0 || g.imageOutputTokens > 0
+// HasUsage 是否已从至少一帧中解析到 usageMetadata 字段。
+func (a *GeminiUsageAccumulator) HasUsage() bool {
+	return a != nil && a.seen
 }
 
-func (g geminiRawUsage) toUsageTokens() pricing.UsageTokens {
-	if !g.nonEmpty() {
+// ToUsageTokens 将累计后的原始字段一次性转换为本 fork 的互斥桶：
+//
+//	input        = max(0, promptTokenCount + toolUsePromptTokenCount - cachedContentTokenCount)
+//	output       = candidatesTokenCount + thoughtsTokenCount（思考按输出计费）
+//	cache_read   = cachedContentTokenCount
+//	reasoning    = thoughtsTokenCount
+//	image_output = candidatesTokensDetails[modality=IMAGE].tokenCount
+func (a *GeminiUsageAccumulator) ToUsageTokens() pricing.UsageTokens {
+	if a == nil || !a.seen {
 		return pricing.UsageTokens{}
 	}
 	return pricing.UsageTokens{
-		InputTokens:       max0(g.prompt + g.toolUsePrompt - g.cached),
-		OutputTokens:      g.candidates + g.thoughts,
-		CacheReadTokens:   g.cached,
-		ReasoningTokens:   g.thoughts,
-		ImageOutputTokens: g.imageOutputTokens,
+		InputTokens:       max0(a.prompt + a.toolUsePrompt - a.cached),
+		OutputTokens:      a.candidates + a.thoughts,
+		CacheReadTokens:   a.cached,
+		ReasoningTokens:   a.thoughts,
+		ImageOutputTokens: a.imageOutputTokens,
 	}
 }
 
-func mergeGeminiRawUsage(prev, next geminiRawUsage) geminiRawUsage {
-	if !next.nonEmpty() {
-		return prev
+// MergeMeta 合并单条 Gemini 响应 map（含 usageMetadata / usage_metadata）或直接传入的 usageMetadata map。
+// 以「最新帧出现过的字段为准」更新原始计数（支持显式 0 覆盖旧值）。
+func (a *GeminiUsageAccumulator) MergeMeta(raw map[string]any) bool {
+	if a == nil || len(raw) == 0 {
+		return false
 	}
-	out := prev
-	if next.prompt > 0 {
-		out.prompt = next.prompt
-	}
-	if next.toolUsePrompt > 0 {
-		out.toolUsePrompt = next.toolUsePrompt
-	}
-	if next.cached > 0 {
-		out.cached = next.cached
-	}
-	if next.candidates > 0 {
-		out.candidates = next.candidates
-	}
-	if next.thoughts > 0 {
-		out.thoughts = next.thoughts
-	}
-	if next.imageOutputTokens > 0 {
-		out.imageOutputTokens = next.imageOutputTokens
-	}
-	return out
-}
-
-// geminiRawUsageFromMap 从单条 Gemini 响应 map 解析 usageMetadata 原始计数。
-func geminiRawUsageFromMap(raw map[string]any) geminiRawUsage {
 	um, _ := raw["usageMetadata"].(map[string]any)
 	if um == nil {
 		um, _ = raw["usage_metadata"].(map[string]any)
 	}
 	if um == nil {
-		return geminiRawUsage{}
+		if hasGeminiUsageField(raw) {
+			um = raw
+		} else {
+			return false
+		}
 	}
-	out := geminiRawUsage{
-		prompt:        max0(mapInt(um, "promptTokenCount", "prompt_token_count")),
-		toolUsePrompt: max0(mapInt(um, "toolUsePromptTokenCount", "tool_use_prompt_token_count")),
-		cached:        max0(mapInt(um, "cachedContentTokenCount", "cached_content_token_count")),
-		candidates:    max0(mapInt(um, "candidatesTokenCount", "candidates_token_count")),
-		thoughts:      max0(mapInt(um, "thoughtsTokenCount", "thoughts_token_count")),
+	updated := false
+	if v, ok := mapIntPresent(um, "promptTokenCount", "prompt_token_count"); ok {
+		a.prompt = max0(v)
+		a.hasPrompt = true
+		updated = true
+	}
+	if v, ok := mapIntPresent(um, "toolUsePromptTokenCount", "tool_use_prompt_token_count"); ok {
+		a.toolUsePrompt = max0(v)
+		a.hasToolUsePrompt = true
+		updated = true
+	}
+	if v, ok := mapIntPresent(um, "cachedContentTokenCount", "cached_content_token_count"); ok {
+		a.cached = max0(v)
+		a.hasCached = true
+		updated = true
+	}
+	if v, ok := mapIntPresent(um, "candidatesTokenCount", "candidates_token_count"); ok {
+		a.candidates = max0(v)
+		a.hasCandidates = true
+		updated = true
+	}
+	if v, ok := mapIntPresent(um, "thoughtsTokenCount", "thoughts_token_count"); ok {
+		a.thoughts = max0(v)
+		a.hasThoughts = true
+		updated = true
 	}
 	details, _ := um["candidatesTokensDetails"].([]any)
 	if details == nil {
 		details, _ = um["candidates_tokens_details"].([]any)
 	}
-	for _, item := range details {
-		d, _ := item.(map[string]any)
-		if modality, _ := d["modality"].(string); strings.EqualFold(modality, "IMAGE") {
-			out.imageOutputTokens += max0(mapInt(d, "tokenCount", "token_count"))
+	if details != nil {
+		imgTokens := 0
+		sawImage := false
+		for _, item := range details {
+			d, _ := item.(map[string]any)
+			if modality, _ := d["modality"].(string); strings.EqualFold(modality, "IMAGE") {
+				if v, ok := mapIntPresent(d, "tokenCount", "token_count"); ok {
+					imgTokens += max0(v)
+					sawImage = true
+				}
+			}
+		}
+		if sawImage {
+			a.imageOutputTokens = imgTokens
+			a.hasImageOutput = true
+			updated = true
 		}
 	}
-	return out
+	if updated {
+		a.seen = true
+	}
+	return updated
 }
 
-func parseGeminiRawUsageJSON(body []byte) (geminiRawUsage, bool) {
-	body = bytes.TrimSpace(body)
-	if len(body) == 0 {
-		return geminiRawUsage{}, false
+func hasGeminiUsageField(m map[string]any) bool {
+	for _, k := range []string{
+		"promptTokenCount", "prompt_token_count",
+		"toolUsePromptTokenCount", "tool_use_prompt_token_count",
+		"cachedContentTokenCount", "cached_content_token_count",
+		"candidatesTokenCount", "candidates_token_count",
+		"thoughtsTokenCount", "thoughts_token_count",
+		"candidatesTokensDetails", "candidates_tokens_details",
+	} {
+		if _, ok := m[k]; ok {
+			return true
+		}
 	}
-	if body[0] == '[' {
+	return false
+}
+
+// MergeFrame 合并单帧 JSON、JSON 数组、NDJSON 或 SSE 文本中的 Gemini usageMetadata。
+func (a *GeminiUsageAccumulator) MergeFrame(data []byte) bool {
+	if a == nil {
+		return false
+	}
+	trim := bytes.TrimSpace(data)
+	if len(trim) == 0 {
+		return false
+	}
+	if a.mergeJSON(trim) {
+		return true
+	}
+	updated := false
+	if payloads := splitSSEDataPayloads(trim); len(payloads) > 0 {
+		for _, payload := range payloads {
+			if a.mergeJSON([]byte(payload)) {
+				updated = true
+			}
+		}
+		return updated
+	}
+	for _, line := range bytes.Split(trim, []byte("\n")) {
+		if a.mergeJSON(line) {
+			updated = true
+		}
+	}
+	return updated
+}
+
+func (a *GeminiUsageAccumulator) mergeJSON(data []byte) bool {
+	trim := bytes.TrimSpace(data)
+	if len(trim) == 0 {
+		return false
+	}
+	if trim[0] == '[' {
 		var items []map[string]any
-		if json.Unmarshal(body, &items) != nil {
-			return geminiRawUsage{}, false
+		if json.Unmarshal(trim, &items) != nil {
+			return false
 		}
-		var out geminiRawUsage
+		updated := false
 		for _, item := range items {
-			out = mergeGeminiRawUsage(out, geminiRawUsageFromMap(item))
+			if a.MergeMeta(item) {
+				updated = true
+			}
 		}
-		return out, true
+		return updated
 	}
-	if body[0] != '{' {
-		return geminiRawUsage{}, false
+	if trim[0] != '{' {
+		return false
 	}
 	var raw map[string]any
-	if json.Unmarshal(body, &raw) != nil {
-		return geminiRawUsage{}, false
+	if json.Unmarshal(trim, &raw) != nil {
+		return false
 	}
-	return geminiRawUsageFromMap(raw), true
+	return a.MergeMeta(raw)
 }
 
 // ParseGeminiUsage 解析 Gemini usageMetadata（JSON、JSON 数组或 SSE 缓冲），输出已扣减 cached 的互斥桶：
@@ -698,36 +786,15 @@ func parseGeminiRawUsageJSON(body []byte) (geminiRawUsage, bool) {
 //	output = candidatesTokenCount + thoughtsTokenCount（思考按输出计费）
 //	cache_read = cachedContentTokenCount；image_output = candidatesTokensDetails[modality=IMAGE].tokenCount
 func ParseGeminiUsage(body []byte) pricing.UsageTokens {
-	trim := bytes.TrimSpace(body)
-	if len(trim) == 0 {
-		return pricing.UsageTokens{}
-	}
-	if raw, ok := parseGeminiRawUsageJSON(trim); ok {
-		return raw.toUsageTokens()
-	}
-	return ParseGeminiStreamUsage(trim)
+	var acc GeminiUsageAccumulator
+	acc.MergeFrame(body)
+	return acc.ToUsageTokens()
 }
 
 // ParseGeminiStreamUsage 从 Gemini 流解析 usage：SSE（alt=sse）、JSON 数组，或旁路收集的逐行 data。
-// usageMetadata 在流中是累计值，合并最新非零字段后一次性计算互斥桶（不重复扣 cached）。
+// usageMetadata 在流中是累计值，按原始字段跨帧合并后一次性计算互斥桶（不重复扣 cached）。
 func ParseGeminiStreamUsage(stream []byte) pricing.UsageTokens {
-	var out geminiRawUsage
-	payloads := splitSSEDataPayloads(stream)
-	if len(payloads) == 0 {
-		if raw, ok := parseGeminiRawUsageJSON(stream); ok && raw.nonEmpty() {
-			return raw.toUsageTokens()
-		}
-		for _, line := range bytes.Split(stream, []byte("\n")) {
-			if raw, ok := parseGeminiRawUsageJSON(line); ok {
-				out = mergeGeminiRawUsage(out, raw)
-			}
-		}
-		return out.toUsageTokens()
-	}
-	for _, payload := range payloads {
-		if raw, ok := parseGeminiRawUsageJSON([]byte(payload)); ok {
-			out = mergeGeminiRawUsage(out, raw)
-		}
-	}
-	return out.toUsageTokens()
+	var acc GeminiUsageAccumulator
+	acc.MergeFrame(stream)
+	return acc.ToUsageTokens()
 }

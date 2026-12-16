@@ -703,11 +703,6 @@ func applyInvoke(res *storage.ModelEvalResult, inv *InvokeResult, effort string)
 	res.EffortEcho = u.ReasoningEffort
 	res.TPS, res.TPSIncludesFirstToken = computeTPS(res.OutputTokens, res.DurationMS, res.FirstTokenMS, u.Stream)
 	mismatch, warn := compareEffort(effort, inv.ExpectedEffort, u.ReasoningEffort)
-	if u.ReasoningEffort == "" && res.Protocol == ProtocolAnthropic {
-		// 网关只从 reasoning_effort / reasoning.effort / output_config.effort / 模型后缀提取强度，
-		// Anthropic 的 thinking.budget_tokens 不会写入用量日志，回读为空属正常，不提示
-		warn = ""
-	}
 	if mismatch {
 		res.EffortMismatch = true
 	}

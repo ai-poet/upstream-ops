@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -161,4 +164,218 @@ func TestAuthenticateInternalGatewayKey(t *testing.T) {
 	if _, err := svc.Runtime.Authenticate(makeCtx(WithInternalGatewayKey(context.Background(), key.ID), "")); err == nil || err.Error() != "gateway group disabled" {
 		t.Fatalf("expected gateway group disabled, got: %v", err)
 	}
+}
+
+func TestWithUsageCollector_SyncPerAttemptWithWriteBehind(t *testing.T) {
+	upFail := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"busy","type":"server_error"}}`)
+	})
+	upOK := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}`)
+	})
+	h := newE2E(t, func(g *storage.GatewayGroup) {
+		g.RetryCount = 0
+		g.FailoverEnabled = true
+		g.FailoverMax = 2
+	},
+		e2eRouteSpec{Upstream: upFail, Protocol: "openai_chat", Weight: 2},
+		e2eRouteSpec{Upstream: upOK, Protocol: "openai_chat", Weight: 1},
+	)
+	// 开启 write-behind：ServeHTTP 返回时数据库可能尚未落盘，但 collector 必须同步拿到全部 attempt。
+	h.svc.StartWriteBehind()
+	t.Cleanup(h.svc.stopWriteBehind)
+
+	var (
+		mu        sync.Mutex
+		collected []storage.GatewayUsageLog
+	)
+	ctx := WithUsageCollector(context.Background(), func(item storage.GatewayUsageLog) {
+		mu.Lock()
+		collected = append(collected, item)
+		mu.Unlock()
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+h.key)
+	rec := httptest.NewRecorder()
+	h.engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	got := append([]storage.GatewayUsageLog(nil), collected...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("collected %d attempts, want 2: %+v", len(got), got)
+	}
+	if got[0].Attempt != 1 || got[0].Success || got[0].StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("attempt 1 = %+v", got[0])
+	}
+	if got[1].Attempt != 2 || !got[1].Success || got[1].StatusCode != http.StatusOK ||
+		got[1].InputTokens != 100 || got[1].OutputTokens != 20 || got[1].TotalCost <= 0 {
+		t.Fatalf("attempt 2 = %+v", got[1])
+	}
+	if got[0].RequestID == "" || got[0].RequestID != got[1].RequestID {
+		t.Fatalf("request ids mismatch: %q vs %q", got[0].RequestID, got[1].RequestID)
+	}
+
+	// 不设 collector 的请求行为不变
+	w2 := h.do(http.MethodPost, "/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("without collector status=%d body=%s", w2.Code, w2.Body.String())
+	}
+
+	// 流式提交后异常中断也能触发 collector（Anthropic 收到 message_start+文本后无 message_stop 直接 EOF）
+	upStreamBreak := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":40,\"output_tokens\":5}}}\n\n")
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part\"}}\n\n")
+	})
+	h2 := newE2E(t, nil, e2eRouteSpec{Upstream: upStreamBreak, Protocol: "anthropic"})
+	var streamLogs []storage.GatewayUsageLog
+	sCtx := WithUsageCollector(context.Background(), func(item storage.GatewayUsageLog) {
+		streamLogs = append(streamLogs, item)
+	})
+	sReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(sCtx)
+	sReq.Header.Set("Content-Type", "application/json")
+	sReq.Header.Set("Authorization", "Bearer "+h2.key)
+	sRec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h2.engine.ServeHTTP(sRec, sReq)
+	if len(streamLogs) != 1 || streamLogs[0].Success || !streamLogs[0].Stream || streamLogs[0].InputTokens != 40 || streamLogs[0].OutputTokens != 5 {
+		t.Fatalf("stream collector = %+v", streamLogs)
+	}
+}
+
+func TestInternalStreamHardCancelAndExternalDrain(t *testing.T) {
+	t.Run("internal auth stream cancels upstream immediately on timeout", func(t *testing.T) {
+		firstSent := make(chan struct{})
+		upstreamCanceled := make(chan struct{})
+		up := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+			fl.Flush()
+			close(firstSent)
+			select {
+			case <-r.Context().Done():
+				close(upstreamCanceled)
+			case <-time.After(10 * time.Second):
+			}
+		})
+		h := newE2E(t, nil, e2eRouteSpec{Upstream: up, Protocol: "openai_chat"})
+		keys, err := h.svc.Keys.ListByGroupID(h.group.ID)
+		if err != nil || len(keys) == 0 {
+			t.Fatalf("keys=%v err=%v", keys, err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var (
+			mu   sync.Mutex
+			logs []storage.GatewayUsageLog
+		)
+		ctx = WithInternalGatewayKey(ctx, keys[0].ID)
+		ctx = WithUsageCollector(ctx, func(item storage.GatewayUsageLog) {
+			mu.Lock()
+			logs = append(logs, item)
+			mu.Unlock()
+		})
+
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+			h.engine.ServeHTTP(rec, req)
+		}()
+
+		<-firstSent
+		time.Sleep(30 * time.Millisecond) // 确保已 commit
+		cancel()
+
+		select {
+		case <-upstreamCanceled:
+		case <-time.After(1 * time.Second):
+			t.Fatal("internal request cancel did not propagate to upstream handler")
+		}
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatal("ServeHTTP did not return promptly after internal context cancel")
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("hard cancel took too long: %s", elapsed)
+		}
+		mu.Lock()
+		n := len(logs)
+		mu.Unlock()
+		if n != 1 {
+			t.Fatalf("expected 1 usage log on cancel, got %d", n)
+		}
+	})
+
+	t.Run("external client disconnect after commit still drains upstream for billing", func(t *testing.T) {
+		firstSent := make(chan struct{})
+		allowFinish := make(chan struct{})
+		upstreamCanceled := make(chan struct{})
+		up := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+			fl.Flush()
+			close(firstSent)
+			select {
+			case <-r.Context().Done():
+				close(upstreamCanceled)
+				return
+			case <-allowFinish:
+			}
+			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":88,\"completion_tokens\":12}}\n\ndata: [DONE]\n\n")
+			fl.Flush()
+		})
+		h := newE2E(t, nil, e2eRouteSpec{Upstream: up, Protocol: "openai_chat"})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+h.key)
+			rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+			h.engine.ServeHTTP(rec, req)
+		}()
+
+		<-firstSent
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		time.Sleep(80 * time.Millisecond)
+		select {
+		case <-upstreamCanceled:
+			t.Fatal("external client disconnect must NOT cancel upstream after commit")
+		default:
+		}
+		close(allowFinish)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("external drain did not complete")
+		}
+		u := latestUsage(t, h)
+		if u.InputTokens != 88 || u.OutputTokens != 12 {
+			t.Fatalf("drained usage = in:%d out:%d, want 88/12", u.InputTokens, u.OutputTokens)
+		}
+	})
 }
