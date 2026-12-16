@@ -166,6 +166,22 @@ func (s *Service) SetProviders(p *storage.GatewayProviders) {
 	s.Providers = p
 }
 
+// InvalidateChannelCache 使指定监控渠道在网关中的配置缓存与源分组缓存立即失效。
+func (s *Service) InvalidateChannelCache(channelID uint) {
+	if s == nil || s.Admin == nil {
+		return
+	}
+	s.Admin.InvalidateChannelCache(channelID)
+}
+
+// ClearRouteKeyBindingsForChannel 清空指定监控渠道关联的路由密钥绑定并立即失效相关缓存。
+func (s *Service) ClearRouteKeyBindingsForChannel(channelID uint) error {
+	if s == nil || s.Admin == nil {
+		return nil
+	}
+	return s.Admin.ClearRouteKeyBindingsForChannel(channelID)
+}
+
 // ListDefaultPrices 返回内置模型价目（管理端只读）。
 func (s *Service) ListDefaultPrices(query string) []pricing.DefaultPriceItem {
 	if s.Pricing == nil {

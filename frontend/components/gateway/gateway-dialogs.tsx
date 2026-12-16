@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
 import {
   CheckCircle2,
@@ -7,6 +8,13 @@ import {
   Search,
   XCircle,
 } from "lucide-react"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -31,8 +39,11 @@ import {
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import { copyText } from "@/lib/clipboard"
+import { apiFetch } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import type {
+  ChannelAPIKey,
+  ChannelAPIKeyPage,
   GatewayEnsureKeysResult,
   GatewayGroup,
   GatewayKey,
@@ -49,6 +60,7 @@ import {
   isRouteTempPaused,
   perTokenToMTok,
   resolveModelSources,
+  routeSourceKind,
   sourceTagTone,
   testBusyKey,
   type GroupFormState,
@@ -407,6 +419,225 @@ export function RoutePauseErrorDialog({
           </Button>
           <Button type="button" onClick={onClose}>
             关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function hasDraftSourceMismatch(
+  draft: Partial<GatewayRoute>,
+  persisted: GatewayRoute,
+): boolean {
+  if (routeSourceKind(draft) !== routeSourceKind(persisted)) return true
+  if ((Number(draft.source_channel_id) || 0) !== (Number(persisted.source_channel_id) || 0)) {
+    return true
+  }
+  const draftGroupID =
+    draft.source_group_id != null && Number(draft.source_group_id) > 0
+      ? Number(draft.source_group_id)
+      : null
+  const persistedGroupID =
+    persisted.source_group_id != null && Number(persisted.source_group_id) > 0
+      ? Number(persisted.source_group_id)
+      : null
+  if (draftGroupID !== persistedGroupID) return true
+  if ((draft.source_group_name ?? "").trim() !== (persisted.source_group_name ?? "").trim()) {
+    return true
+  }
+  return false
+}
+
+/**
+ * 精确重绑路由的上游密钥：从服务端已保存路由所属渠道的密钥列表里选一把，只改这条路由。
+ * 用于上游密钥被删除 / 过期后修复绑定，不新建、不修改上游密钥本身。
+ */
+export function RouteKeyBindingDialog({
+  route,
+  groupID,
+  onClose,
+  onBound,
+}: {
+  route: Partial<GatewayRoute> | null
+  groupID?: number | null
+  onClose: () => void
+  onBound: (route: GatewayRoute) => void
+}) {
+  const [persistedRoute, setPersistedRoute] = useState<GatewayRoute | null>(null)
+  const [keys, setKeys] = useState<ChannelAPIKey[]>([])
+  const [loading, setLoading] = useState(false)
+  const [binding, setBinding] = useState(false)
+  const [selected, setSelected] = useState("")
+  const [error, setError] = useState<string | null>(null)
+  const routeID = Number(route?.id) || 0
+  const effectiveGroupID = Number(groupID || route?.gateway_group_id) || 0
+
+  useEffect(() => {
+    if (!routeID || !effectiveGroupID) {
+      setPersistedRoute(null)
+      setKeys([])
+      setSelected("")
+      setError(null)
+      setLoading(false)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    setSelected("")
+    setKeys([])
+    setPersistedRoute(null)
+
+    ;(async () => {
+      try {
+        const res = await apiFetch<{ items: GatewayRoute[] }>(
+          `/gateway/groups/${effectiveGroupID}/routes`,
+        )
+        if (cancelled) return
+        const found = (res.items ?? []).find((item) => item.id === routeID) ?? null
+        if (!found) {
+          setError("未找到已保存的路由记录，请刷新或先保存路由后再操作")
+          return
+        }
+        setPersistedRoute(found)
+        if (routeSourceKind(found) !== "monitor" || !found.source_channel_id) {
+          setError("仅监控渠道路由支持重新绑定上游密钥")
+          return
+        }
+        const page = await apiFetch<ChannelAPIKeyPage>(
+          `/channels/${found.source_channel_id}/api-keys?page=1&page_size=100`,
+        )
+        if (cancelled) return
+        setKeys(page.items ?? [])
+      } catch (e) {
+        if (cancelled) return
+        setError(e instanceof Error ? e.message : "加载路由或上游密钥失败")
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [routeID, effectiveGroupID])
+
+  const sourceDirty = Boolean(
+    route && persistedRoute && hasDraftSourceMismatch(route, persistedRoute),
+  )
+  const persistedInvalid =
+    !persistedRoute ||
+    routeSourceKind(persistedRoute) !== "monitor" ||
+    !persistedRoute.source_channel_id
+  const bindDisabled = binding || loading || persistedInvalid || sourceDirty || !selected
+  const displayedChannelID = persistedRoute?.source_channel_id ?? 0
+  const displayedGroup = persistedRoute
+    ? persistedRoute.source_group_name ||
+      (persistedRoute.source_group_id ? `ID ${persistedRoute.source_group_id}` : "未指定")
+    : "加载中…"
+
+  async function bind() {
+    if (!persistedRoute || persistedInvalid || sourceDirty || !selected) return
+    setBinding(true)
+    setError(null)
+    try {
+      const updated = await apiFetch<GatewayRoute>(
+        `/gateway/groups/${persistedRoute.gateway_group_id}/routes/${persistedRoute.id}/key`,
+        {
+          method: "PUT",
+          headers: persistedRoute.updated_at
+            ? { "If-Match": persistedRoute.updated_at }
+            : undefined,
+          body: JSON.stringify({ source_api_key_id: Number(selected) }),
+        },
+      )
+      toast.success("已重新绑定上游密钥")
+      onBound(updated)
+      onClose()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "绑定失败")
+    } finally {
+      setBinding(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={!!route}
+      onOpenChange={(next) => {
+        if (!next) onClose()
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>重新绑定上游密钥</DialogTitle>
+          <DialogDescription>
+            路由 #{persistedRoute?.id ?? route?.id} · 渠道 #
+            {displayedChannelID || "—"} · 源分组 {displayedGroup}
+            。只更新这条路由的绑定，不会创建、改名或修改上游密钥。
+          </DialogDescription>
+        </DialogHeader>
+        {sourceDirty ? (
+          <p className="text-sm text-destructive">
+            路由来源有未保存的修改，请先保存后再重新绑定
+          </p>
+        ) : null}
+        {error ? (
+          <p className="text-sm text-destructive">{error}</p>
+        ) : null}
+        {loading ? (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> 正在读取路由与上游密钥列表…
+          </p>
+        ) : persistedInvalid ? null : (
+          <div className="space-y-2">
+            <Label>选择该渠道下的密钥（第 1 页，最多 100 条）</Label>
+            <Select
+              value={selected}
+              onValueChange={setSelected}
+              disabled={binding || sourceDirty}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="选择要绑定的上游密钥" />
+              </SelectTrigger>
+              <SelectContent className="max-h-72">
+                {keys.map((key) => (
+                  <SelectItem key={key.id} value={String(key.id)}>
+                    #{key.id} · {key.name || "未命名"} · {key.status}
+                    {key.group_name || key.group
+                      ? ` · ${key.group_name || key.group}`
+                      : ""}
+                  </SelectItem>
+                ))}
+                {keys.length === 0 ? (
+                  <SelectItem value="__empty" disabled>
+                    该渠道暂无可选密钥
+                  </SelectItem>
+                ) : null}
+              </SelectContent>
+            </Select>
+            <p className="text-[11px] leading-5 text-muted-foreground">
+              只能绑定路由源分组下、状态可用且未过期的密钥；服务端会再次校验。
+            </p>
+          </div>
+        )}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={onClose}
+            disabled={binding}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            onClick={() => void bind()}
+            disabled={bindDisabled}
+          >
+            {binding ? <Loader2 className="size-4 animate-spin" /> : null}
+            确认绑定
           </Button>
         </DialogFooter>
       </DialogContent>

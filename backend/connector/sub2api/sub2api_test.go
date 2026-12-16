@@ -587,6 +587,129 @@ func TestListAPIKeys(t *testing.T) {
 	if len(page.Items) != 1 || page.Items[0].Key != "sk-full" || page.Items[0].GroupID == nil || *page.Items[0].GroupID != 3 || page.Items[0].GroupName != "pro" || page.Items[0].GroupRatio != 1.5 {
 		t.Fatalf("page = %#v", page)
 	}
+	if page.Malformed {
+		t.Fatalf("valid page marked malformed: %#v", page)
+	}
+}
+
+func TestListAPIKeysMalformedItems(t *testing.T) {
+	cases := []struct {
+		name      string
+		items     string
+		wantMalf  bool
+		wantCount int
+	}{
+		{
+			name:      "valid with group_id",
+			items:     `[{"id":8,"name":"main","group_id":3,"status":"active"}]`,
+			wantMalf:  false,
+			wantCount: 1,
+		},
+		{
+			name:      "valid with null group_id",
+			items:     `[{"id":8,"name":"main","group_id":null,"status":"active"}]`,
+			wantMalf:  false,
+			wantCount: 1,
+		},
+		{
+			name:      "valid with omitted group_id",
+			items:     `[{"id":8,"name":"main","status":"active"}]`,
+			wantMalf:  false,
+			wantCount: 1,
+		},
+		{
+			name:      "missing name",
+			items:     `[{"id":8,"group_id":3,"status":"active"}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "empty name",
+			items:     `[{"id":8,"name":"  ","group_id":3,"status":"active"}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "missing id",
+			items:     `[{"name":"main","group_id":3,"status":"active"}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "non-positive group_id",
+			items:     `[{"id":8,"name":"main","group_id":0,"status":"active"}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "non-object item null",
+			items:     `[null,{"id":8,"name":"main","group_id":3,"status":"active"}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/groups/available":
+					_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","rate_multiplier":1.2}]}`))
+				case "/api/v1/groups/rates":
+					_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"3":1.5}}`))
+				default:
+					_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"items":` + tc.items + `,"total":1,"page":1,"page_size":10,"pages":1}}`))
+				}
+			}))
+			defer srv.Close()
+
+			page, err := New().ListAPIKeys(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"}, connector.APIKeyQuery{Page: 1, PageSize: 10})
+			if err != nil {
+				t.Fatalf("ListAPIKeys: %v", err)
+			}
+			if page.Malformed != tc.wantMalf {
+				t.Fatalf("Malformed = %v, want %v (page=%#v)", page.Malformed, tc.wantMalf, page)
+			}
+			if len(page.Items) != tc.wantCount {
+				t.Fatalf("items len = %d, want %d", len(page.Items), tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestListAPIKeysMalformedPagination(t *testing.T) {
+	cases := []struct {
+		name     string
+		data     string
+		wantMalf bool
+		wantPage int
+	}{
+		{name: "empty object", data: `{}`, wantMalf: true, wantPage: 1},
+		{name: "null data", data: `null`, wantMalf: true, wantPage: 1},
+		{name: "missing total", data: `{"items":[]}`, wantMalf: true, wantPage: 1},
+		{name: "items not array", data: `{"items":{},"total":0}`, wantMalf: true, wantPage: 1},
+		{name: "negative page_size", data: `{"items":[],"total":0,"page":1,"page_size":-1,"pages":1}`, wantMalf: true, wantPage: 1},
+		{name: "negative pages", data: `{"items":[],"total":0,"page":1,"page_size":10,"pages":-1}`, wantMalf: true, wantPage: 1},
+		{name: "explicit zero page", data: `{"items":[],"total":0,"page":0,"page_size":10,"pages":1}`, wantMalf: true, wantPage: 0},
+		{name: "explicit wrong page preserved", data: `{"items":[],"total":0,"page":4,"page_size":10,"pages":1}`, wantMalf: false, wantPage: 4},
+		{name: "valid response", data: `{"items":[],"total":0,"page":1,"page_size":10,"pages":1}`, wantMalf: false, wantPage: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":` + tc.data + `}`))
+			}))
+			defer srv.Close()
+			page, err := New().ListAPIKeys(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"}, connector.APIKeyQuery{Page: 1, PageSize: 10})
+			if err != nil {
+				t.Fatalf("ListAPIKeys: %v", err)
+			}
+			if page.Malformed != tc.wantMalf || page.Page != tc.wantPage {
+				t.Fatalf("page = %#v, want Malformed=%v Page=%d", page, tc.wantMalf, tc.wantPage)
+			}
+		})
+	}
 }
 
 func TestListAPIKeyGroups(t *testing.T) {
@@ -707,6 +830,66 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	}
 	if key != "sk-custom" {
 		t.Fatalf("key = %q", key)
+	}
+}
+
+func TestRevealAPIKeyVerifiesIDAndStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		data    string
+		wantKey string
+		wantErr bool
+	}{
+		{
+			name:    "matching id and active status",
+			data:    `{"id":8,"key":"sk-ok","name":"main","status":"active"}`,
+			wantKey: "sk-ok",
+		},
+		{
+			name:    "matching id and omitted status",
+			data:    `{"id":8,"key":"sk-empty-status","name":"main"}`,
+			wantKey: "sk-empty-status",
+		},
+		{
+			name:    "mismatched id rejected",
+			data:    `{"id":9,"key":"sk-wrong-id","name":"other","status":"active"}`,
+			wantErr: true,
+		},
+		{
+			name:    "missing id rejected",
+			data:    `{"key":"sk-no-id","name":"other","status":"active"}`,
+			wantErr: true,
+		},
+		{
+			name:    "inactive status rejected",
+			data:    `{"id":8,"key":"sk-disabled","name":"main","status":"inactive"}`,
+			wantErr: true,
+		},
+		{
+			name:    "expired status rejected",
+			data:    `{"id":8,"key":"sk-expired","name":"main","status":"expired"}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":` + tc.data + `}`))
+			}))
+			defer srv.Close()
+
+			key, err := New().RevealAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"}, 8)
+			if tc.wantErr {
+				if err == nil || key != "" {
+					t.Fatalf("want error and empty key, got key=%q err=%v", key, err)
+				}
+				return
+			}
+			if err != nil || key != tc.wantKey {
+				t.Fatalf("got key=%q err=%v, want %q", key, err, tc.wantKey)
+			}
+		})
 	}
 }
 

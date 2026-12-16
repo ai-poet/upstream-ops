@@ -579,6 +579,226 @@ func TestListAPIKeys(t *testing.T) {
 	if len(page.Items) != 1 || page.Items[0].Status != "active" || page.Items[0].AllowIPs != "1.1.1.1" || page.Items[0].GroupName != "default" || page.Items[0].GroupRatio != 1.25 {
 		t.Fatalf("page = %#v", page)
 	}
+	if page.Malformed {
+		t.Fatalf("valid page marked malformed: %#v", page)
+	}
+}
+
+func TestListAPIKeysMalformedItems(t *testing.T) {
+	cases := []struct {
+		name      string
+		items     string
+		wantMalf  bool
+		wantCount int
+	}{
+		{
+			name:      "valid with non-empty group",
+			items:     `[{"id":9,"name":"main","group":"default","status":1}]`,
+			wantMalf:  false,
+			wantCount: 1,
+		},
+		{
+			name:      "valid with empty string group",
+			items:     `[{"id":9,"name":"main","group":"","status":1}]`,
+			wantMalf:  false,
+			wantCount: 1,
+		},
+		{
+			name:      "missing name",
+			items:     `[{"id":9,"group":"default","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "empty name",
+			items:     `[{"id":9,"name":"   ","group":"default","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "null name",
+			items:     `[{"id":9,"name":null,"group":"default","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "missing group",
+			items:     `[{"id":9,"name":"main","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "null group",
+			items:     `[{"id":9,"name":"main","group":null,"status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "zero id",
+			items:     `[{"id":0,"name":"main","group":"default","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+		{
+			name:      "non-object item null",
+			items:     `[null,{"id":9,"name":"main","group":"default","status":1}]`,
+			wantMalf:  true,
+			wantCount: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/user/self/groups" {
+					_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"default":{"ratio":1,"desc":"default"}}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":` + tc.items + `,"total":1,"page":1,"page_size":10,"pages":1}}`))
+			}))
+			defer srv.Close()
+
+			page, err := New().ListAPIKeys(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{Cookie: "session=1", UserID: "7"}, connector.APIKeyQuery{Page: 1, PageSize: 10})
+			if err != nil {
+				t.Fatalf("ListAPIKeys: %v", err)
+			}
+			if page.Malformed != tc.wantMalf {
+				t.Fatalf("Malformed = %v, want %v (page=%#v)", page.Malformed, tc.wantMalf, page)
+			}
+			if len(page.Items) != tc.wantCount {
+				t.Fatalf("items len = %d, want %d", len(page.Items), tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestListAPIKeysMalformedPagination(t *testing.T) {
+	cases := []struct {
+		name      string
+		data      string
+		wantMalf  bool
+		checkPage func(t *testing.T, p *connector.APIKeyPage)
+	}{
+		{
+			name:     "empty object",
+			data:     `{}`,
+			wantMalf: true,
+		},
+		{
+			name:     "null data",
+			data:     `null`,
+			wantMalf: true,
+		},
+		{
+			name:     "non-object data",
+			data:     `[]`,
+			wantMalf: true,
+		},
+		{
+			name:     "missing total",
+			data:     `{"items":[]}`,
+			wantMalf: true,
+		},
+		{
+			name:     "missing items",
+			data:     `{"total":0}`,
+			wantMalf: true,
+		},
+		{
+			name:     "items null not array",
+			data:     `{"items":null,"total":0}`,
+			wantMalf: true,
+		},
+		{
+			name:     "negative total",
+			data:     `{"items":[],"total":-1,"page":1,"page_size":10,"pages":1}`,
+			wantMalf: true,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Total != -1 {
+					t.Fatalf("total = %d, want -1", p.Total)
+				}
+			},
+		},
+		{
+			name:     "explicit zero page",
+			data:     `{"items":[],"total":0,"page":0,"page_size":10,"pages":1}`,
+			wantMalf: true,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Page != 0 {
+					t.Fatalf("page = %d, want 0 preserved", p.Page)
+				}
+			},
+		},
+		{
+			name:     "negative page_size",
+			data:     `{"items":[],"total":0,"page":1,"page_size":-5,"pages":1}`,
+			wantMalf: true,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.PageSize != -5 {
+					t.Fatalf("page_size = %d, want -5 preserved", p.PageSize)
+				}
+			},
+		},
+		{
+			name:     "negative pages",
+			data:     `{"items":[],"total":0,"page":1,"page_size":10,"pages":-2}`,
+			wantMalf: true,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Pages != -2 {
+					t.Fatalf("pages = %d, want -2 preserved", p.Pages)
+				}
+			},
+		},
+		{
+			name:     "explicit wrong page preserved",
+			data:     `{"items":[],"total":0,"page":3,"page_size":10,"pages":1}`,
+			wantMalf: false,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Page != 3 {
+					t.Fatalf("page = %d, want 3 preserved", p.Page)
+				}
+			},
+		},
+		{
+			name:     "valid omitted optional page fields",
+			data:     `{"items":[],"total":0}`,
+			wantMalf: false,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Page != 1 || p.PageSize != 10 || p.Pages != 1 {
+					t.Fatalf("derived page = %#v", p)
+				}
+			},
+		},
+		{
+			name:     "valid zero pages when total zero",
+			data:     `{"items":[],"total":0,"page":1,"page_size":10,"pages":0}`,
+			wantMalf: false,
+			checkPage: func(t *testing.T, p *connector.APIKeyPage) {
+				if p.Pages != 0 {
+					t.Fatalf("pages = %d, want 0", p.Pages)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":` + tc.data + `}`))
+			}))
+			defer srv.Close()
+			page, err := New().ListAPIKeys(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{Cookie: "session=1", UserID: "7"}, connector.APIKeyQuery{Page: 1, PageSize: 10})
+			if err != nil {
+				t.Fatalf("ListAPIKeys: %v", err)
+			}
+			if page.Malformed != tc.wantMalf {
+				t.Fatalf("Malformed = %v, want %v (page=%#v)", page.Malformed, tc.wantMalf, page)
+			}
+			if tc.checkPage != nil {
+				tc.checkPage(t, page)
+			}
+		})
+	}
 }
 
 func TestListAPIKeyGroups(t *testing.T) {

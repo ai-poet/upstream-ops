@@ -44,6 +44,11 @@ type Service struct {
 	// 该集合需要分页拉取上游全部密钥计算，monitor 每次刷新和前端切页都会用到，
 	// 缓存以 channelID 为 key（TTL 见 apiKeyGroupSetTTL）。
 	apiKeyGroupSetCache sync.Map
+
+	// catalogCache 缓存"上游模型目录"（分组 → 模型归属）。
+	// 一次请求可能带上百个模型，切分组时不应重复打上游；TTL 见 catalogTTL。
+	catalogCacheMu sync.Mutex
+	catalogCache   map[uint]*catalogCacheEntry
 }
 
 func NewService(
@@ -61,6 +66,7 @@ func NewService(
 		Rates:        rates,
 		MonitorLogs:  monitorLogs,
 		Cipher:       cipher,
+		catalogCache: make(map[uint]*catalogCacheEntry),
 	}
 }
 
@@ -380,6 +386,8 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if err := s.Channels.Update(c); err != nil {
 		return nil, err
 	}
+	s.InvalidateUpstreamCatalog(c.ID)
+	s.apiKeyGroupSetCache.Delete(c.ID)
 	return c, nil
 }
 
@@ -486,6 +494,8 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 
 func (s *Service) Delete(id uint) error {
 	_ = s.AuthSessions.Delete(id)
+	s.InvalidateUpstreamCatalog(id)
+	s.apiKeyGroupSetCache.Delete(id)
 	return s.Channels.Delete(id)
 }
 
@@ -501,6 +511,8 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 	if err := s.AuthSessions.Delete(c.ID); err != nil {
 		return nil, err
 	}
+	s.InvalidateUpstreamCatalog(c.ID)
+	s.apiKeyGroupSetCache.Delete(c.ID)
 	if c.CredentialMode == storage.CredentialModeToken {
 		c.PasswordCipher = ""
 		c.LastError = ""
@@ -676,21 +688,21 @@ func (s *Service) EnsureSession(
 		session, err := s.buildSessionFromToken(c)
 		if err != nil {
 			progress.Fail(ctx, progress.StageSession, err.Error())
-			_ = s.Channels.SetLastError(c.ID, err.Error())
+			s.setAuthLastError(ctx, c.ID, err.Error())
 			return nil, err
 		}
 		// 走一次 CheckAuth 确认 token 仍有效。失败时如果有 refresh_token，先尝试刷新并回写。
 		if err := conn.CheckAuth(ctx, resolved, session); err != nil {
 			if refreshed, ok, refreshErr := s.refreshProvidedTokenSession(ctx, c, resolved, conn, session); refreshErr != nil {
 				progress.Fail(ctx, progress.StageSession, refreshErr.Error())
-				_ = s.Channels.SetLastError(c.ID, refreshErr.Error())
+				s.setAuthLastError(ctx, c.ID, refreshErr.Error())
 				return nil, refreshErr
 			} else if ok {
 				return refreshed, nil
 			}
 			msg := "token 已失效，请重新粘贴凭据：" + err.Error()
 			progress.Fail(ctx, progress.StageSession, msg)
-			_ = s.Channels.SetLastError(c.ID, msg)
+			s.setAuthLastError(ctx, c.ID, msg)
 			return nil, errors.New(msg)
 		}
 		_ = s.Channels.SetLastError(c.ID, "")
@@ -745,7 +757,7 @@ func (s *Service) refreshStoredSession(
 	if err != nil {
 		if !connector.ShouldLoginAfterRefreshError(err) {
 			progress.Fail(ctx, progress.StageSession, err.Error())
-			_ = s.Channels.SetLastError(c.ID, err.Error())
+			s.setAuthLastError(ctx, c.ID, err.Error())
 			return nil, false, err
 		}
 		progress.OK(ctx, progress.StageSession, "刷新失败，重新登录")
@@ -867,7 +879,7 @@ func (s *Service) login(
 	if err != nil {
 		progress.Fail(ctx, progress.StageLogin, err.Error())
 		_ = s.AuthSessions.Delete(c.ID)
-		_ = s.Channels.SetLastError(c.ID, err.Error())
+		s.setAuthLastError(ctx, c.ID, err.Error())
 		return nil, err
 	}
 	if err := s.persistSession(c.ID, session); err != nil {
@@ -1263,6 +1275,19 @@ func errString(err error) string {
 	return err.Error()
 }
 
+type skipAuthLastErrorCtxKey struct{}
+
+func withSkipAuthLastError(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipAuthLastErrorCtxKey{}, true)
+}
+
+func (s *Service) setAuthLastError(ctx context.Context, channelID uint, msg string) {
+	if skip, _ := ctx.Value(skipAuthLastErrorCtxKey{}).(bool); skip {
+		return
+	}
+	_ = s.Channels.SetLastError(channelID, msg)
+}
+
 // apiKeyGroupSetTTL "已创建密钥的分组集合"缓存有效期。
 // 选 30s：让 monitor 每分钟一次的扫描仍可获到新数据，前端切页 30s 内不再打上游。
 const apiKeyGroupSetTTL = 30 * time.Second
@@ -1343,12 +1368,39 @@ func (s *Service) ListAPIKeyGroupSet(ctx context.Context, channelID uint) (*APIK
 	isSub2API := c.Type == storage.ChannelTypeSub2API
 
 	const pageSize = 100
+	var (
+		first      *connector.APIKeyPage
+		totalItems int64
+		seenIDs    = make(map[int64]struct{})
+	)
 	for page := 1; page <= maxAPIKeyListPages; page++ {
 		p, err := conn.ListAPIKeys(ctx, resolved, session, connector.APIKeyQuery{Page: page, PageSize: pageSize})
 		if err != nil {
 			return nil, err
 		}
+		if p == nil || p.Malformed || p.Page != page || p.PageSize <= 0 || p.PageSize > pageSize || p.Total < 0 || p.Pages < 0 || len(p.Items) > p.PageSize {
+			return nil, errors.New("上游密钥分页无效")
+		}
+		expectedPages := (p.Total + int64(p.PageSize) - 1) / int64(p.PageSize)
+		if expectedPages < 1 {
+			expectedPages = 1
+		}
+		if int64(p.Pages) != expectedPages && !(p.Total == 0 && p.Pages == 0) {
+			return nil, errors.New("上游密钥分页无效")
+		}
+		if first == nil {
+			first = p
+		} else if first.Total != p.Total || first.PageSize != p.PageSize || first.Pages != p.Pages {
+			return nil, errors.New("上游密钥分页无效")
+		}
 		for _, k := range p.Items {
+			if k.ID <= 0 {
+				return nil, errors.New("上游密钥分页无效")
+			}
+			if _, dup := seenIDs[k.ID]; dup {
+				return nil, errors.New("上游密钥分页无效")
+			}
+			seenIDs[k.ID] = struct{}{}
 			if isSub2API {
 				if k.GroupID != nil && *k.GroupID > 0 {
 					set.IDs[*k.GroupID] = struct{}{}
@@ -1359,8 +1411,18 @@ func (s *Service) ListAPIKeyGroupSet(ctx context.Context, channelID uint) (*APIK
 				set.Names[name] = struct{}{}
 			}
 		}
-		if p.Pages <= 0 || page >= p.Pages {
+		totalItems += int64(len(p.Items))
+		if int64(page) == expectedPages {
+			if totalItems != p.Total {
+				return nil, errors.New("上游密钥分页无效")
+			}
 			break
+		}
+		if len(p.Items) != p.PageSize {
+			return nil, errors.New("上游密钥分页无效")
+		}
+		if page == maxAPIKeyListPages {
+			return nil, errors.New("上游密钥分页超过安全上限")
 		}
 	}
 	_ = s.Channels.SetLastError(c.ID, "")

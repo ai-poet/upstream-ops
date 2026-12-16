@@ -146,6 +146,26 @@ type RouteInput struct {
 	ImagesURLToB64JSON bool `json:"images_url_to_b64_json"`
 }
 
+// BindRouteKeyInput 为单条路由精准绑定指定上游密钥的输入。
+type BindRouteKeyInput struct {
+	SourceAPIKeyID int64 `json:"source_api_key_id"`
+}
+
+// RouteKeyBindingError 路由上游密钥绑定/补齐过程中的可安全对外展示的业务校验错误。
+type RouteKeyBindingError struct {
+	Code    string
+	Message string
+	cause   error
+}
+
+func (e *RouteKeyBindingError) Error() string {
+	return e.Message
+}
+
+func (e *RouteKeyBindingError) Unwrap() error {
+	return e.cause
+}
+
 // EnsureKeyRouteResult 单条路由 Ensure 上游密钥的结果。
 type EnsureKeyRouteResult struct {
 	RouteID      uint   `json:"route_id"`

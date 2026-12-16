@@ -341,6 +341,7 @@ type RoutesPanelProps = {
   onLoadProviderOptions: () => void
   onSaveRoutes: () => void
   onEnsureKeys: () => void
+  onRebindKey: (route: Partial<GatewayRoute>) => void
   onClearRoutePause: (routeID?: number) => void
   onShowPauseError: (route: Partial<GatewayRoute>) => void
   /** 路由 id → 已测模型的成功数 / 总数（渠道测试与「模型」页的探测共用） */
@@ -367,6 +368,7 @@ export function RoutesPanel({
   onLoadProviderOptions,
   onSaveRoutes,
   onEnsureKeys,
+  onRebindKey,
   onClearRoutePause,
   onShowPauseError,
   routeTestSummary,
@@ -827,9 +829,26 @@ export function RoutesPanel({
                 </span>
               )
             ) : (
-              r.source_api_key_name || (
-                <span className="text-muted-foreground">保存后生成</span>
-              )
+              <div className="flex items-center gap-1.5">
+                <span className="min-w-0 flex-1 truncate">
+                  {r.source_api_key_name || (
+                    <span className="text-muted-foreground">保存后生成</span>
+                  )}
+                </span>
+                {r.id ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 shrink-0 px-1.5 text-xs"
+                    disabled={busy || !chId}
+                    title="上游密钥被删除或过期时，选择该渠道下的现有密钥重新绑定"
+                    onClick={() => onRebindKey(r)}
+                  >
+                    {r.source_api_key_name ? "重新绑定" : "绑定密钥"}
+                  </Button>
+                ) : null}
+              </div>
             )}
           </div>
         </>
@@ -977,9 +996,9 @@ export function RoutesPanel({
         className="h-9"
         onClick={() => void onEnsureKeys()}
         disabled={busy}
-        title="保存路由时会自动生成缺少的上游密钥；上游那把 Key 被删除或禁用后，点这里重新对齐全部路由"
+        title="仅补齐尚未绑定上游密钥的启用路由；已绑定密钥若失效请使用对应路由行的「重新绑定」"
       >
-        <Play className="size-3.5" /> 修复上游密钥
+        <Play className="size-3.5" /> 补齐缺失密钥
       </Button>
     </div>
     <details className="group text-[11px] leading-5 text-muted-foreground md:hidden">

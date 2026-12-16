@@ -677,19 +677,38 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 	if err != nil {
 		return nil, fmt.Errorf("newapi api keys: %w", err)
 	}
-	var raw struct {
-		Items    []newAPIToken `json:"items"`
-		Total    int64         `json:"total"`
-		Page     int           `json:"page"`
-		PageSize int           `json:"page_size"`
-		Pages    int           `json:"pages"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	env, err := connector.ParseAPIKeyPageEnvelope(body, page, pageSize)
+	if err != nil {
 		return nil, fmt.Errorf("newapi api keys decode: %w", err)
 	}
-	groups, _ := c.newAPIGroupMap(ctx, ch, session)
-	items := make([]connector.APIKey, 0, len(raw.Items))
-	for _, item := range raw.Items {
+	malformed := env.Malformed
+	var rawItems []newAPIToken
+	if env.HasItems {
+		rawObjects, itemsMalformed, err := connector.ValidateAPIKeyItemsRaw(env.RawItems, connector.APIKeyItemValidation{
+			RequireGroup: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("newapi api keys decode: %w", err)
+		}
+		if itemsMalformed {
+			malformed = true
+		}
+		rawItems = make([]newAPIToken, 0, len(rawObjects))
+		for _, rawObj := range rawObjects {
+			var item newAPIToken
+			if err := json.Unmarshal(rawObj, &item); err != nil {
+				malformed = true
+				continue
+			}
+			rawItems = append(rawItems, item)
+		}
+	}
+	var groups map[string]connector.APIKeyGroup
+	if len(rawItems) > 0 {
+		groups, _ = c.newAPIGroupMap(ctx, ch, session)
+	}
+	items := make([]connector.APIKey, 0, len(rawItems))
+	for _, item := range rawItems {
 		key := item.toConnector()
 		if g, ok := groups[key.Group]; ok {
 			key.GroupName = g.Name
@@ -698,21 +717,13 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 		}
 		items = append(items, key)
 	}
-	if raw.Page <= 0 {
-		raw.Page = page
-	}
-	if raw.PageSize <= 0 {
-		raw.PageSize = pageSize
-	}
-	if raw.Pages <= 0 {
-		raw.Pages = pagesFromTotal(raw.Total, raw.PageSize)
-	}
 	return &connector.APIKeyPage{
-		Items:    items,
-		Total:    raw.Total,
-		Page:     raw.Page,
-		PageSize: raw.PageSize,
-		Pages:    raw.Pages,
+		Items:     items,
+		Total:     env.Total,
+		Page:      env.Page,
+		PageSize:  env.PageSize,
+		Pages:     env.Pages,
+		Malformed: malformed,
 	}, nil
 }
 

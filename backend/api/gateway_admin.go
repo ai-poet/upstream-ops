@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/gateway/pricing"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // registerGatewayAdmin 在管理 API 下注册 /gateway/* 路由。
@@ -42,6 +44,7 @@ func registerGatewayAdmin(g *gin.RouterGroup, d *Deps) {
 		// routes under group
 		gp.GET("/groups/:id/routes", func(c *gin.Context) { listGatewayGroupRoutes(c, d) })
 		gp.PUT("/groups/:id/routes", func(c *gin.Context) { saveGatewayGroupRoutes(c, d) })
+		gp.PUT("/groups/:id/routes/:route_id/key", func(c *gin.Context) { bindGatewayRouteKey(c, d) })
 		gp.POST("/groups/:id/routes/ensure-keys", func(c *gin.Context) { ensureGatewayGroupRouteKeys(c, d) })
 		gp.POST("/groups/:id/routes/fetch-models", func(c *gin.Context) { fetchGatewayRouteModels(c, d) })
 
@@ -350,6 +353,89 @@ func saveGatewayGroupRoutes(c *gin.Context, d *Deps) {
 		resp["ensure_keys"] = ensured
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+func bindGatewayRouteKey(c *gin.Context, d *Deps) {
+	groupID, err := parseUintParam(c, "id")
+	if err != nil || groupID == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid group id"})
+		return
+	}
+	routeID, err := parseUintParam(c, "route_id")
+	if err != nil || routeID == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid route id"})
+		return
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain only a positive source_api_key_id"})
+		return
+	}
+	field, err := decoder.Token()
+	if err != nil || field != "source_api_key_id" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain only a positive source_api_key_id"})
+		return
+	}
+	var in gateway.BindRouteKeyInput
+	if err := decoder.Decode(&in.SourceAPIKeyID); err != nil || in.SourceAPIKeyID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain only a positive source_api_key_id"})
+		return
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain only a positive source_api_key_id"})
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain a single JSON object"})
+		return
+	}
+	var expectedUpdatedAt time.Time
+	if values := c.Request.Header.Values("If-Match"); len(values) > 0 {
+		if len(values) > 1 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid If-Match header"})
+			return
+		}
+		parsed, err := parseRouteIfMatchHeader(values[0])
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid If-Match header"})
+			return
+		}
+		expectedUpdatedAt = parsed
+	}
+	route, err := d.Gateway.Admin.BindRouteKeyAt(c.Request.Context(), groupID, routeID, in, expectedUpdatedAt)
+	if err != nil {
+		var bindingError *gateway.RouteKeyBindingError
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "gateway group or route not found"})
+		case errors.Is(err, storage.ErrGatewayRouteChanged):
+			c.JSON(http.StatusConflict, gin.H{"error": "route changed during key binding; reload the route and retry"})
+		case errors.As(err, &bindingError):
+			c.JSON(http.StatusBadRequest, gin.H{"error": bindingError.Message, "code": bindingError.Code})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "unable to bind route key"})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, route)
+}
+
+func parseRouteIfMatchHeader(raw string) (time.Time, error) {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimSpace(strings.Trim(v, `"`))
+	if v == "" {
+		return time.Time{}, errors.New("empty If-Match")
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if parsed.IsZero() {
+		return time.Time{}, errors.New("zero If-Match timestamp")
+	}
+	return parsed, nil
 }
 
 // fetchGatewayRouteModels 拉取一条路由（含未保存的草稿）上游能访问的模型，供「转发模型」勾选。

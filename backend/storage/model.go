@@ -524,6 +524,7 @@ type GatewayRoute struct {
 	SourceAPIKeyID          int64      `gorm:"not null;default:0" json:"source_api_key_id"`
 	SourceAPIKeyName        string     `gorm:"size:256;not null;default:''" json:"source_api_key_name"`
 	SourceAPIKeyCipher      string     `gorm:"type:text" json:"-"`
+	SourceSiteURL           string     `gorm:"size:512;not null;default:''" json:"-"`
 	TempUnschedulableUntil  *time.Time `json:"temp_unschedulable_until,omitempty"`
 	TempUnschedulableReason string     `gorm:"type:text" json:"temp_unschedulable_reason,omitempty"`
 	// TempUnschedulableAt / TempUnschedulableRequestID：最近一次触发暂停的失败请求时间与网关 request_id

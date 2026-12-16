@@ -518,6 +518,172 @@ func TestEnsureSessionSerializesRefreshByChannel(t *testing.T) {
 	}
 }
 
+func TestListAPIKeyGroupSetRejectsMalformedPaginationAndDoesNotCache(t *testing.T) {
+	var listHits atomic.Int32
+	var mode atomic.Int32 // 0=malformed data:{}, 1=missing item group, 2=valid
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"id":1,"username":"u"}}`))
+	})
+	mux.HandleFunc("/api/user/self/groups", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"vip":{"ratio":1.2,"desc":"VIP"}}}`))
+	})
+	mux.HandleFunc("/api/token/", func(w http.ResponseWriter, r *http.Request) {
+		listHits.Add(1)
+		switch mode.Load() {
+		case 0:
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{}}`))
+		case 1:
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":1,"name":"k1","status":1}],"total":1,"page":1,"page_size":100,"pages":1}}`))
+		default:
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":1,"name":"k1","group":"vip","status":1}],"total":1,"page":1,"page_size":100,"pages":1}}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	svc, cipher := testService(t)
+	enc, err := cipher.Encrypt(`{"access_token":"tok","user_id":"1"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &storage.Channel{
+		Name:           "malformed-group-set",
+		Type:           storage.ChannelTypeNewAPI,
+		SiteURL:        srv.URL,
+		Username:       "u",
+		PasswordCipher: enc,
+		CredentialMode: storage.CredentialModeToken,
+	}
+	if err := svc.Channels.Create(ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. data:{} 必须报错且不写缓存，二次调用必须再次请求上游。
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil {
+		t.Fatal("expected error for malformed data:{}")
+	}
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil {
+		t.Fatal("expected error on retry for malformed data:{}")
+	}
+	if got := listHits.Load(); got != 2 {
+		t.Fatalf("malformed page was cached: listHits = %d, want 2", got)
+	}
+
+	// 2. 条目缺 group 字段（Malformed=true）也必须报错且不写缓存。
+	mode.Store(1)
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil {
+		t.Fatal("expected error for item missing group field")
+	}
+	if got := listHits.Load(); got != 3 {
+		t.Fatalf("listHits = %d, want 3", got)
+	}
+
+	// 3. 上游恢复正常后返回正确分组集合并命中缓存。
+	mode.Store(2)
+	set, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID)
+	if err != nil {
+		t.Fatalf("valid ListAPIKeyGroupSet: %v", err)
+	}
+	if !set.ContainsGroupName("vip") {
+		t.Fatalf("expected vip in set, got %#v", set)
+	}
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err != nil {
+		t.Fatalf("cached ListAPIKeyGroupSet: %v", err)
+	}
+	if got := listHits.Load(); got != 4 {
+		t.Fatalf("valid set was not cached: listHits = %d, want 4", got)
+	}
+}
+
+func TestListAPIKeyGroupSetRejectsDuplicateKeyIDsAcrossPagesAndDoesNotCache(t *testing.T) {
+	var listHits atomic.Int32
+	var mode atomic.Int32 // 0=duplicate ID across 2 pages, 1=invalid ID<=0, 2=valid 2 pages
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"id":1,"username":"u"}}`))
+	})
+	mux.HandleFunc("/api/token/", func(w http.ResponseWriter, r *http.Request) {
+		listHits.Add(1)
+		p := r.URL.Query().Get("p")
+		switch mode.Load() {
+		case 0:
+			// 两页 total=2、page_size=1、pages=2 恰好匹配，但第 2 页重复返回 id=10。
+			if p == "1" {
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":10,"name":"k1","group":"vip","status":1}],"total":2,"page":1,"page_size":1,"pages":2}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":10,"name":"k1","group":"vip","status":1}],"total":2,"page":2,"page_size":1,"pages":2}}`))
+			}
+		case 1:
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":0,"name":"k0","group":"vip","status":1}],"total":1,"page":1,"page_size":1,"pages":1}}`))
+		default:
+			if p == "1" {
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":10,"name":"k1","group":"vip","status":1}],"total":2,"page":1,"page_size":1,"pages":2}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":11,"name":"k2","group":"pro","status":1}],"total":2,"page":2,"page_size":1,"pages":2}}`))
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	svc, cipher := testService(t)
+	enc, err := cipher.Encrypt(`{"access_token":"tok","user_id":"1"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &storage.Channel{
+		Name:           "dup-pages-group-set",
+		Type:           storage.ChannelTypeNewAPI,
+		SiteURL:        srv.URL,
+		Username:       "u",
+		PasswordCipher: enc,
+		CredentialMode: storage.CredentialModeToken,
+	}
+	if err := svc.Channels.Create(ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 跨页重复密钥 ID 必须报错且不写缓存。
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil || err.Error() != "上游密钥分页无效" {
+		t.Fatalf("expected 上游密钥分页无效 for duplicate key ID across pages, got %v", err)
+	}
+	if got := listHits.Load(); got != 2 {
+		t.Fatalf("expected 2 pages fetched before duplicate rejection, got %d", got)
+	}
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil || err.Error() != "上游密钥分页无效" {
+		t.Fatalf("expected 上游密钥分页无效 on retry for duplicate key ID, got %v", err)
+	}
+	if got := listHits.Load(); got != 4 {
+		t.Fatalf("duplicate-page result was cached: listHits = %d, want 4", got)
+	}
+
+	// 2. 无效 ID <= 0 也必须报错且不写缓存。
+	mode.Store(1)
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err == nil || err.Error() != "上游密钥分页无效" {
+		t.Fatalf("expected 上游密钥分页无效 for non-positive key ID, got %v", err)
+	}
+	if got := listHits.Load(); got != 5 {
+		t.Fatalf("listHits = %d, want 5", got)
+	}
+
+	// 3. 恢复为不重复两页后成功返回两个分组并写入缓存。
+	mode.Store(2)
+	set, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID)
+	if err != nil {
+		t.Fatalf("valid 2-page ListAPIKeyGroupSet: %v", err)
+	}
+	if !set.ContainsGroupName("vip") || !set.ContainsGroupName("pro") {
+		t.Fatalf("expected vip and pro in set, got %#v", set)
+	}
+	if _, err := svc.ListAPIKeyGroupSet(context.Background(), ch.ID); err != nil {
+		t.Fatalf("cached ListAPIKeyGroupSet: %v", err)
+	}
+	if got := listHits.Load(); got != 7 {
+		t.Fatalf("valid 2-page set was not cached: listHits = %d, want 7", got)
+	}
+}
+
 func newStoredNewAPIChannel(t *testing.T, siteURL string) (*Service, *storage.Channel, *connector.Channel, connector.Connector) {
 	t.Helper()
 	svc, cipher := testService(t)

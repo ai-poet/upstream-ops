@@ -111,3 +111,10 @@ func (svc *core) cachedChannel(id uint) (*storage.Channel, error) {
 	}
 	return &ch, nil
 }
+
+func (svc *core) invalidateChannelCache(channelID uint) {
+	if svc == nil || channelID == 0 {
+		return
+	}
+	svc.configCache().channels.Delete(channelID)
+}

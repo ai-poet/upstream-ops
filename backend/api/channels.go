@@ -46,6 +46,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.POST("/:id/api-keys/:key_id/reveal", func(c *gin.Context) { revealChannelAPIKey(c, d) })
 	gp.POST("/:id/sync", func(c *gin.Context) { syncChannel(c, d) })
 	gp.GET("/:id/rates", func(c *gin.Context) { channelRates(c, d) })
+	gp.GET("/:id/upstream-catalog", func(c *gin.Context) { channelUpstreamCatalog(c, d) })
 	gp.GET("/:id/balance-history", func(c *gin.Context) { balanceHistory(c, d) })
 }
 
@@ -348,15 +349,30 @@ func updateChannel(c *gin.Context, d *Deps) {
 		}
 		groupName = &normalized
 	}
-	subscriptionEnabled := in.SubscriptionEnabled
-	if subscriptionEnabled != nil {
+	var prevChannel *storage.Channel
+	if d.Channels != nil {
 		current, err := d.Channels.FindByID(id)
 		if err != nil {
 			fail(c, http.StatusNotFound, err)
 			return
 		}
-		enabled := current.Type == storage.ChannelTypeSub2API && *subscriptionEnabled
+		prevChannel = current
+	}
+	subscriptionEnabled := in.SubscriptionEnabled
+	if subscriptionEnabled != nil && prevChannel != nil {
+		enabled := prevChannel.Type == storage.ChannelTypeSub2API && *subscriptionEnabled
 		subscriptionEnabled = &enabled
+	}
+	siteURLChanged := prevChannel != nil && in.SiteURL != nil &&
+		normalizeChannelSiteURL(prevChannel.SiteURL) != normalizeChannelSiteURL(*in.SiteURL)
+	if siteURLChanged && d.Gateway != nil {
+		if clearErr := d.Gateway.Admin.ClearRouteKeyBindingsForChannel(id); clearErr != nil {
+			if d.Log != nil {
+				d.Log.Warn("clear gateway route key bindings before channel site_url change", "channel_id", id, "err", clearErr)
+			}
+			fail(c, http.StatusInternalServerError, fmt.Errorf("清理关联路由密钥绑定失败，渠道未更新，请重试"))
+			return
+		}
 	}
 	updated, err := d.ChannelSvc.Update(id, channel.UpdateInput{
 		Name:                   in.Name,
@@ -383,10 +399,20 @@ func updateChannel(c *gin.Context, d *Deps) {
 		GroupName:              groupName,
 	})
 	if err != nil {
+		if siteURLChanged && d.Gateway != nil {
+			d.Gateway.Admin.InvalidateChannelCache(id)
+		}
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
+	if d.Gateway != nil {
+		d.Gateway.Admin.InvalidateChannelCache(id)
+	}
 	c.JSON(http.StatusOK, gin.H{"data": channelOutputFor(d, *updated)})
+}
+
+func normalizeChannelSiteURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 func deleteChannel(c *gin.Context, d *Deps) {
@@ -395,9 +421,24 @@ func deleteChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	if d.Gateway != nil {
+		if clearErr := d.Gateway.Admin.ClearRouteKeyBindingsForChannel(id); clearErr != nil {
+			if d.Log != nil {
+				d.Log.Warn("clear gateway route key bindings before channel delete", "channel_id", id, "err", clearErr)
+			}
+			fail(c, http.StatusInternalServerError, fmt.Errorf("清理关联路由密钥绑定失败，渠道未删除，请重试"))
+			return
+		}
+	}
 	if err := d.ChannelSvc.Delete(id); err != nil {
+		if d.Gateway != nil {
+			d.Gateway.Admin.InvalidateChannelCache(id)
+		}
 		fail(c, http.StatusInternalServerError, err)
 		return
+	}
+	if d.Gateway != nil {
+		d.Gateway.Admin.InvalidateChannelCache(id)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -426,6 +467,9 @@ func toggleChannel(c *gin.Context, d *Deps, enabled bool) {
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
+	}
+	if d.Gateway != nil {
+		d.Gateway.Admin.InvalidateChannelCache(id)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "monitor_enabled": enabled})
 }
@@ -780,6 +824,32 @@ func channelRates(c *gin.Context, d *Deps) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
+}
+
+// channelUpstreamCatalog 返回「分组 → 模型」上游目录，供渠道卡片的分组内模型视图使用。
+//
+// 只读上游、不落库；服务层带 5 分钟缓存，?fresh=1 可强制刷新。
+// 降级场景（上游不支持 / 会话失效 / 拉取失败）仍返回 200 + degrade 字段，
+// 让前端能展示分组配置并给出原因，而不是只弹一个错误。
+func channelUpstreamCatalog(c *gin.Context, d *Deps) {
+	id, err := uintParam(c, "id")
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	fresh := c.Query("fresh") == "1" || strings.EqualFold(c.Query("fresh"), "true")
+	cat, catErr := d.ChannelSvc.GetUpstreamCatalog(c.Request.Context(), id, fresh)
+
+	payload := gin.H{
+		"channel_id": id,
+		"data":       cat,
+		"fetched_at": time.Now().Format(time.RFC3339),
+	}
+	if catErr != nil {
+		// 失败也回 200：前端据 degrade 字段区分「降级」与「彻底失败」；对外仅返回固定安全提示。
+		payload["error"] = "读取上游模型目录失败，请稍后重试"
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 func balanceHistory(c *gin.Context, d *Deps) {

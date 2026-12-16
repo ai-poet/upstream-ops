@@ -260,11 +260,12 @@ type APIKeyQuery struct {
 }
 
 type APIKeyPage struct {
-	Items    []APIKey `json:"items"`
-	Total    int64    `json:"total"`
-	Page     int      `json:"page"`
-	PageSize int      `json:"page_size"`
-	Pages    int      `json:"pages"`
+	Items     []APIKey `json:"items"`
+	Total     int64    `json:"total"`
+	Page      int      `json:"page"`
+	PageSize  int      `json:"page_size"`
+	Pages     int      `json:"pages"`
+	Malformed bool     `json:"-"`
 }
 
 type APIKeyGroup struct {

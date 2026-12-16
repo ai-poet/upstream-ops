@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // ---------- GatewayProviders（直连渠道） ----------
@@ -386,6 +388,9 @@ func (r *GatewayKeys) ApplyUsageDeltas(deltas map[uint]KeyUsageDelta) error {
 // GatewayRoutes 网关路由仓储。
 type GatewayRoutes struct{ db *gorm.DB }
 
+// ErrGatewayRouteChanged 在读取上游并准备绑定密钥期间，目标路由已被并发修改或删除。
+var ErrGatewayRouteChanged = errors.New("gateway route changed during key binding")
+
 // NewGatewayRoutes 构造网关路由仓储。
 func NewGatewayRoutes(db *gorm.DB) *GatewayRoutes { return &GatewayRoutes{db: db} }
 
@@ -408,6 +413,76 @@ func (r *GatewayRoutes) FindByID(id uint) (*GatewayRoute, error) {
 	return &item, nil
 }
 
+// SameGatewayRouteSource 判断两条路由是否指向相同的上游来源（直连渠道 ID，或监控渠道 + 源分组）。
+func SameGatewayRouteSource(left, right GatewayRoute) bool {
+	if left.NormalizeSourceKind() != right.NormalizeSourceKind() {
+		return false
+	}
+	if left.NormalizeSourceKind() == GatewayRouteSourceProvider {
+		return left.GatewayProviderID == right.GatewayProviderID
+	}
+	if left.SourceChannelID != right.SourceChannelID {
+		return false
+	}
+	if left.SourceGroupID != nil || right.SourceGroupID != nil {
+		return left.SourceGroupID != nil && right.SourceGroupID != nil &&
+			*left.SourceGroupID == *right.SourceGroupID
+	}
+	return strings.TrimSpace(left.SourceGroupName) == strings.TrimSpace(right.SourceGroupName)
+}
+
+// BindSourceKeyIfUnchanged 仅当路由快照未发生任何来源、绑定或更新时间变更时，原子更新其上游密钥绑定。
+func (r *GatewayRoutes) BindSourceKeyIfUnchanged(expected *GatewayRoute, keyID int64, keyName, keyCipher string, siteURL ...string) (err error) {
+	defer bumpGatewayConfig(&err)
+	if expected == nil || expected.ID == 0 {
+		return ErrGatewayRouteChanged
+	}
+	query := r.db.Session(&gorm.Session{Logger: r.db.Logger.LogMode(logger.Silent)}).Model(&GatewayRoute{}).Where(map[string]any{
+		"id":                  expected.ID,
+		"gateway_group_id":    expected.GatewayGroupID,
+		"source_channel_id":   expected.SourceChannelID,
+		"gateway_provider_id": expected.GatewayProviderID,
+		"source_group_id":     expected.SourceGroupID,
+		"source_api_key_id":   expected.SourceAPIKeyID,
+	})
+	for _, field := range []struct{ column, value string }{
+		{"source_kind", expected.SourceKind},
+		{"source_group_name", expected.SourceGroupName},
+		{"source_api_key_name", expected.SourceAPIKeyName},
+		{"source_api_key_cipher", expected.SourceAPIKeyCipher},
+	} {
+		comparison := "COALESCE(?, '') = ?"
+		if r.db.Dialector.Name() == "mysql" {
+			comparison = "BINARY COALESCE(?, '') = BINARY ?"
+		}
+		query = query.Where(clause.Expr{SQL: comparison, Vars: []any{clause.Column{Name: field.column}, field.value}})
+	}
+	if expected.UpdatedAt.IsZero() {
+		query = query.Where("updated_at IS NULL OR updated_at = ?", expected.UpdatedAt)
+	} else {
+		query = query.Where("updated_at = ?", expected.UpdatedAt)
+	}
+	updates := map[string]any{
+		"source_api_key_id":     keyID,
+		"source_api_key_name":   keyName,
+		"source_api_key_cipher": keyCipher,
+		"updated_at":            time.Now(),
+	}
+	if len(siteURL) > 0 {
+		if normalizedSite := strings.TrimRight(strings.TrimSpace(siteURL[0]), "/"); normalizedSite != "" {
+			updates["source_site_url"] = normalizedSite
+		}
+	}
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrGatewayRouteChanged
+	}
+	return nil
+}
+
 // SaveForGroup 全量保存某组下的路由列表。
 //
 // 重要：尽量保留已有 route.ID（原地 Update），避免「删表重建」导致 usage 日志里的
@@ -418,7 +493,7 @@ func (r *GatewayRoutes) SaveForGroup(groupID uint, list []GatewayRoute) (err err
 	defer bumpGatewayConfig(&err)
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var existing []GatewayRoute
-		if err := tx.Where("gateway_group_id = ?", groupID).Find(&existing).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("gateway_group_id = ?", groupID).Find(&existing).Error; err != nil {
 			return err
 		}
 		byID := make(map[uint]GatewayRoute, len(existing))
@@ -455,14 +530,12 @@ func (r *GatewayRoutes) SaveForGroup(groupID uint, list []GatewayRoute) (err err
 			}
 
 			// 保留已有上游密钥 / 暂停状态：来源未变时不丢
-			sameSource := hasPrev &&
-				prev.NormalizeSourceKind() == list[i].NormalizeSourceKind() &&
-				prev.SourceChannelID == list[i].SourceChannelID &&
-				prev.GatewayProviderID == list[i].GatewayProviderID
+			sameSource := hasPrev && SameGatewayRouteSource(prev, list[i])
 			if sameSource {
 				list[i].SourceAPIKeyID = prev.SourceAPIKeyID
 				list[i].SourceAPIKeyName = prev.SourceAPIKeyName
 				list[i].SourceAPIKeyCipher = prev.SourceAPIKeyCipher
+				list[i].SourceSiteURL = prev.SourceSiteURL
 				list[i].TempUnschedulableUntil = prev.TempUnschedulableUntil
 				list[i].TempUnschedulableReason = prev.TempUnschedulableReason
 				list[i].TempUnschedulableAt = prev.TempUnschedulableAt
@@ -475,6 +548,7 @@ func (r *GatewayRoutes) SaveForGroup(groupID uint, list []GatewayRoute) (err err
 				list[i].SourceAPIKeyID = 0
 				list[i].SourceAPIKeyName = ""
 				list[i].SourceAPIKeyCipher = ""
+				list[i].SourceSiteURL = ""
 				list[i].TempUnschedulableUntil = nil
 				list[i].TempUnschedulableReason = ""
 				list[i].TempUnschedulableAt = nil
@@ -625,6 +699,23 @@ func (r *GatewayRoutes) UpdateSourceKey(id uint, keyID int64, keyName, keyCipher
 		"source_api_key_name":   keyName,
 		"source_api_key_cipher": keyCipher,
 	}).Error
+}
+
+// ClearSourceKeysByChannel 清空某监控渠道关联的全部路由上游密钥绑定（不触碰直连渠道及其他渠道路由）。
+func (r *GatewayRoutes) ClearSourceKeysByChannel(channelID uint) (err error) {
+	if channelID == 0 {
+		return nil
+	}
+	defer bumpGatewayConfig(&err)
+	return r.db.Model(&GatewayRoute{}).
+		Where("source_channel_id = ? AND source_kind IN ?", channelID, []string{GatewayRouteSourceMonitor, ""}).
+		Updates(map[string]any{
+			"source_api_key_id":     0,
+			"source_api_key_name":   "",
+			"source_api_key_cipher": "",
+			"source_site_url":       "",
+			"updated_at":            time.Now(),
+		}).Error
 }
 
 // UpdateSourceGroupSnapshot 补全源分组显示名（保留 source_group_id）。

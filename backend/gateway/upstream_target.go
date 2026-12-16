@@ -51,6 +51,9 @@ func (svc *core) resolveUpstreamTarget(route *storage.GatewayRoute) (*upstreamTa
 	if err != nil {
 		return nil, fmt.Errorf("channel not found: %w", err)
 	}
+	if boundSite := normalizeRouteSiteURL(route.SourceSiteURL); boundSite != "" && boundSite != normalizeRouteSiteURL(ch.SiteURL) {
+		return nil, errors.New("route upstream key binding is for a different channel site; rebind key")
+	}
 	secret, err := svc.Cipher.Decrypt(route.SourceAPIKeyCipher)
 	if err != nil || strings.TrimSpace(secret) == "" {
 		return nil, errors.New("missing upstream api key; run ensure-keys")

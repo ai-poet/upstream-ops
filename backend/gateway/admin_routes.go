@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
 )
 
 // ListRoutes 列出路由（库内顺序，不实时拉上游）。
@@ -172,6 +172,11 @@ func (a *AdminService) SaveRoutes(groupID uint, inputs []RouteInput) ([]storage.
 			if in.SourceChannelID == 0 {
 				return nil, fmt.Errorf("route[%d]: source_channel_id is required", i)
 			}
+			if a.Channels != nil && (route.SourceGroupID == nil || *route.SourceGroupID <= 0) && route.SourceGroupName == "" {
+				if ch, chErr := a.Channels.FindByID(in.SourceChannelID); chErr == nil && ch != nil && ch.Type == storage.ChannelTypeSub2API {
+					return nil, fmt.Errorf("route[%d]: sub2api 路由必须选择源分组", i)
+				}
+			}
 			route.GatewayProviderID = 0
 		}
 		list = append(list, route)
@@ -207,20 +212,23 @@ func (a *AdminService) EnsureMissingRouteKeys(ctx context.Context, groupID uint)
 	return a.ensureRouteKeys(ctx, groupID, routeNeedsUpstreamKey)
 }
 
-// routeNeedsUpstreamKey 监控渠道路由还没有上游密钥，或已存的密钥名与当前「渠道 + 源分组」的统一名对不上
-// （换过源分组、或是旧版按路由命名的 Key）。直连渠道的密钥在直连配置里，不需要。
+// routeNeedsUpstreamKey 启用且尚未绑定上游密钥的监控渠道路由需要补齐密钥。
+// 换过源分组的路由在 SaveForGroup 中会清空旧绑定，自动命中此判断；直连渠道的密钥在直连配置里，不需要。
 func routeNeedsUpstreamKey(r *storage.GatewayRoute) bool {
-	if r.NormalizeSourceKind() == storage.GatewayRouteSourceProvider {
+	if r.NormalizeSourceKind() == storage.GatewayRouteSourceProvider || !r.Enabled {
 		return false
 	}
-	if strings.TrimSpace(r.SourceAPIKeyCipher) == "" {
-		return true
-	}
-	return strings.TrimSpace(r.SourceAPIKeyName) != stableUpstreamKeyName(r.SourceChannelID, r.SourceGroupID, r.SourceGroupName)
+	return r.SourceAPIKeyID == 0 && strings.TrimSpace(r.SourceAPIKeyCipher) == ""
 }
 
 // ensureRouteKeys only 为 nil 时处理全部路由，否则只处理 only 返回 true 的路由。
 func (a *AdminService) ensureRouteKeys(ctx context.Context, groupID uint, only func(*storage.GatewayRoute) bool) (*EnsureKeysResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := a.Groups.FindByID(groupID); err != nil {
+		return nil, err
+	}
 	all, err := a.Routes.ListByGroupID(groupID)
 	if err != nil {
 		return nil, err
@@ -235,48 +243,35 @@ func (a *AdminService) ensureRouteKeys(ctx context.Context, groupID uint, only f
 		}
 	}
 	results := make([]EnsureKeyRouteResult, len(routes))
-	if len(routes) == 0 {
-		list, err := a.Routes.ListByGroupID(groupID)
-		if err != nil {
-			return nil, err
-		}
-		return &EnsureKeysResult{Items: list, Routes: results}, nil
-	}
-
-	// 同名上游 Key 串行 ensure，避免并发 Create 裂变；不同 Key 可并行。
-	var keyLocks sync.Map // keyName -> *sync.Mutex
-	lockKeyName := func(name string) func() {
-		v, _ := keyLocks.LoadOrStore(name, &sync.Mutex{})
-		m := v.(*sync.Mutex)
-		m.Lock()
-		return m.Unlock
-	}
-
-	sem := make(chan struct{}, a.gatewayRuntime().RouteBatchConcurrency)
-	var wg sync.WaitGroup
-	for i := range routes {
-		i := i
-		r := &routes[i]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				results[i] = EnsureKeyRouteResult{
-					RouteID:    r.ID,
-					SourceKind: r.NormalizeSourceKind(),
-					ChannelID:  r.SourceChannelID,
-					ProviderID: r.GatewayProviderID,
-					Error:      ctx.Err().Error(),
+	if len(routes) > 0 {
+		// 恢复按 RouteBatchConcurrency 并发；同渠道由渠道级锁串行，避免稳定名称
+		// 相同的新密钥被并发创建，跨渠道仍可并行。
+		sem := make(chan struct{}, a.gatewayRuntime().RouteBatchConcurrency)
+		var wg sync.WaitGroup
+		for i := range routes {
+			i := i
+			r := &routes[i]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[i] = EnsureKeyRouteResult{
+						RouteID:    r.ID,
+						SourceKind: r.NormalizeSourceKind(),
+						ChannelID:  r.SourceChannelID,
+						ProviderID: r.GatewayProviderID,
+						Error:      ctx.Err().Error(),
+					}
+					return
 				}
-				return
-			}
-			results[i] = a.ensureRouteKeyResult(ctx, groupID, r, lockKeyName)
-		}()
+				results[i] = a.ensureRouteKeyResult(ctx, groupID, r)
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	list, err := a.Routes.ListByGroupID(groupID)
 	if err != nil {
@@ -295,13 +290,10 @@ func (a *AdminService) ensureRouteKeys(ctx context.Context, groupID uint, only f
 	return out, nil
 }
 
-// ensureRouteKeyResult 处理单条路由 ensure；lockKeyName 对相同稳定 Key 名加锁防并发创建。
-
 func (a *AdminService) ensureRouteKeyResult(
 	ctx context.Context,
 	groupID uint,
 	r *storage.GatewayRoute,
-	lockKeyName func(string) func(),
 ) EnsureKeyRouteResult {
 	rr := EnsureKeyRouteResult{
 		RouteID:    r.ID,
@@ -324,18 +316,62 @@ func (a *AdminService) ensureRouteKeyResult(
 		return rr
 	}
 	chName := ""
-	if ch, e := a.Channels.FindByID(r.SourceChannelID); e == nil && ch != nil {
-		chName = ch.Name
-		rr.ChannelName = ch.Name
+	if !r.Enabled {
+		rr.Skipped = true
+		rr.SkipReason = "路由已停用"
+		return rr
+	}
+	if r.SourceAPIKeyID > 0 || strings.TrimSpace(r.SourceAPIKeyCipher) != "" {
+		rr.Skipped = true
+		rr.KeyName = r.SourceAPIKeyName
+		rr.SkipReason = "路由已绑定密钥"
+		return rr
+	}
+	if a.Channels != nil {
+		if ch, e := a.Channels.FindByID(r.SourceChannelID); e == nil && ch != nil {
+			chName = ch.Name
+			rr.ChannelName = ch.Name
+		}
 	}
 	rr.Label = formatChannelGroupLabel(chName, r.SourceGroupName, r.SourceChannelID)
 	rr.KeyName = stableUpstreamKeyName(r.SourceChannelID, r.SourceGroupID, r.SourceGroupName)
 
-	if unlock := lockKeyName(rr.KeyName); unlock != nil {
-		defer unlock()
+	unlock := a.lockRouteKeyChannel(r.SourceChannelID)
+	defer unlock()
+	// 获取渠道锁后重新读取路由快照，若等待期间已绑定 / 停用 / 删除 / 换来源则跳过，避免创建多余密钥。
+	current, findErr := a.Routes.FindByID(r.ID)
+	if findErr != nil {
+		if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			rr.Skipped = true
+			rr.SkipReason = "路由已不存在"
+			return rr
+		}
+		rr.Error = safeRouteKeyError(findErr)
+		return rr
 	}
-	if err := a.ensureSourceAPIKey(ctx, groupID, r); err != nil {
-		rr.Error = err.Error()
+	if current.GatewayGroupID != groupID || !storage.SameGatewayRouteSource(*r, *current) {
+		rr.Skipped = true
+		rr.SkipReason = "路由来源已变化"
+		return rr
+	}
+	if current.NormalizeSourceKind() == storage.GatewayRouteSourceProvider {
+		rr.Skipped = true
+		rr.SkipReason = "直连渠道无需 ensure（密钥在直连配置中）"
+		return rr
+	}
+	if !current.Enabled {
+		rr.Skipped = true
+		rr.SkipReason = "路由已停用"
+		return rr
+	}
+	if current.SourceAPIKeyID > 0 || strings.TrimSpace(current.SourceAPIKeyCipher) != "" {
+		rr.Skipped = true
+		rr.KeyName = current.SourceAPIKeyName
+		rr.SkipReason = "路由已绑定密钥"
+		return rr
+	}
+	if err := a.ensureSourceAPIKeyLocked(ctx, groupID, current); err != nil {
+		rr.Error = safeRouteKeyError(err)
 		return rr
 	}
 	rr.OK = true
@@ -359,19 +395,9 @@ func (a *AdminService) ensureRouteKeyResult(
 // 不再使用 upstream-ops-gw-g{组}-r{路由}（会按路由裂变）。
 
 func (a *AdminService) ensureSourceAPIKey(ctx context.Context, groupID uint, route *storage.GatewayRoute) error {
-	_ = groupID // 命名不再依赖网关组 ID，保留参数以兼容调用方
-	if route.NormalizeSourceKind() == storage.GatewayRouteSourceProvider {
-		return nil
-	}
-	keyID, keyName, secret, err := a.ensureUpstreamKey(ctx, route)
-	if err != nil {
-		return err
-	}
-	cipherText, err := a.Cipher.Encrypt(secret)
-	if err != nil {
-		return err
-	}
-	return a.Routes.UpdateSourceKey(route.ID, keyID, keyName, cipherText)
+	unlock := a.lockRouteKeyChannel(route.SourceChannelID)
+	defer unlock()
+	return a.ensureSourceAPIKeyLocked(ctx, groupID, route)
 }
 
 // FetchRouteModels 拉取一条路由（可以是还没保存的草稿）的上游能访问的模型：用这条路由转发时会用的密钥
@@ -384,6 +410,7 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 	}
 	route := storage.GatewayRoute{
 		ID:                in.ID,
+		GatewayGroupID:    groupID,
 		SourceKind:        strings.ToLower(strings.TrimSpace(in.SourceKind)),
 		SourceChannelID:   in.SourceChannelID,
 		GatewayProviderID: in.GatewayProviderID,
@@ -404,6 +431,9 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 		if err != nil {
 			return nil, fmt.Errorf("直连渠道不存在: %w", err)
 		}
+		if a.Cipher == nil {
+			return nil, errors.New("加密服务不可用")
+		}
 		if secret, err = a.Cipher.Decrypt(p.APIKeyCipher); err != nil || strings.TrimSpace(secret) == "" {
 			return nil, errors.New("直连渠道的密钥为空或解密失败")
 		}
@@ -411,6 +441,9 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 	} else {
 		if route.SourceChannelID == 0 {
 			return nil, errors.New("请先选择监控渠道")
+		}
+		if a.Channels == nil {
+			return nil, errors.New("渠道服务不可用")
 		}
 		if ch, err = a.Channels.FindByID(route.SourceChannelID); err != nil {
 			return nil, fmt.Errorf("监控渠道不存在: %w", err)
@@ -426,107 +459,50 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 	return storage.NormalizeModelList(models), nil
 }
 
-// monitorRouteSecret 监控渠道路由会用的上游 Key 明文：本路由已存的、或别的路由存过的同名统一 Key，
-// 都没有时在上游找到或新建。
+// monitorRouteSecret 监控渠道路由会用的上游 Key 明文：
+//   - 已持久化路由且来源未变、已有绑定密钥：直接解密使用该绑定密钥（允许自定义密钥名）。
+//   - 新草稿 / 未绑定 / 来源已变：取渠道锁，复用与 ensure 相同的严格流程（完整分页查稳定名、
+//     必要时创建并回读校验，绝不修改任何已有密钥、不写路由）。
 func (a *AdminService) monitorRouteSecret(ctx context.Context, route *storage.GatewayRoute) (string, error) {
-	name := stableUpstreamKeyName(route.SourceChannelID, route.SourceGroupID, route.SourceGroupName)
-	decrypt := func(r *storage.GatewayRoute) string {
-		if r == nil || strings.TrimSpace(r.SourceAPIKeyCipher) == "" || r.SourceAPIKeyName != name {
-			return ""
-		}
-		secret, err := a.Cipher.Decrypt(r.SourceAPIKeyCipher)
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(secret)
+	if route == nil || route.SourceChannelID == 0 {
+		return "", routeKeyError("invalid_route_source", "请先选择监控渠道")
 	}
-	if route.ID > 0 {
-		if r, err := a.Routes.FindByID(route.ID); err == nil {
-			if secret := decrypt(r); secret != "" {
-				return secret, nil
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if route.ID > 0 && a.Routes != nil && a.Cipher != nil {
+		if persisted, err := a.Routes.FindByID(route.ID); err == nil && persisted != nil &&
+			(route.GatewayGroupID == 0 || persisted.GatewayGroupID == route.GatewayGroupID) &&
+			storage.SameGatewayRouteSource(*persisted, *route) &&
+			strings.TrimSpace(persisted.SourceAPIKeyCipher) != "" {
+			siteMatches := true
+			if persistedSite := normalizeRouteSiteURL(persisted.SourceSiteURL); persistedSite != "" && a.Channels != nil {
+				ch, chErr := a.Channels.FindByID(route.SourceChannelID)
+				if chErr != nil || ch == nil {
+					siteMatches = false
+				} else if currentSite := normalizeRouteSiteURL(ch.SiteURL); currentSite != "" && persistedSite != currentSite {
+					siteMatches = false
+				}
+			}
+			if siteMatches {
+				if secret, decErr := a.Cipher.Decrypt(persisted.SourceAPIKeyCipher); decErr == nil && isValidUpstreamSecret(secret) {
+					return secret, nil
+				}
 			}
 		}
 	}
-	if r, err := a.Routes.FindKeyedBySourceKeyName(name); err == nil {
-		if secret := decrypt(r); secret != "" {
-			return secret, nil
-		}
-	}
-	_, _, secret, err := a.ensureUpstreamKey(ctx, route)
-	return secret, err
-}
-
-// ensureUpstreamKey 在监控渠道上找到（或新建）这条路由「渠道 + 源分组」的统一 Key，对齐名字与源分组，
-// 返回 Key 明文；不写路由（保存路由 / 拉取模型共用）。
-func (a *AdminService) ensureUpstreamKey(ctx context.Context, route *storage.GatewayRoute) (keyID int64, keyName, secret string, err error) {
-	sourceChannel, err := a.Channels.FindByID(route.SourceChannelID)
+	unlock := a.lockRouteKeyChannel(route.SourceChannelID)
+	defer unlock()
+	channel, sourceGroup, err := a.routeKeySource(ctx, route)
 	if err != nil {
-		return 0, "", "", err
+		return "", err
 	}
-	// 统一名：渠道 + 源分组；跨网关组共用
-	keyName = stableUpstreamKeyName(route.SourceChannelID, route.SourceGroupID, route.SourceGroupName)
-	legacyName := strings.TrimSpace(route.SourceAPIKeyName) // 旧版 g{组}-r{路由} 等，用于迁移复用
-
-	unlimitedQuota := boolPtr(sourceChannel.Type == storage.ChannelTypeNewAPI)
-	neverExpire := int64PtrIf(sourceChannel.Type == storage.ChannelTypeNewAPI, -1)
-
-	// 优先按统一名搜索
-	page, err := a.ChannelAPI.ListAPIKeys(ctx, route.SourceChannelID, connector.APIKeyQuery{
-		Page: 1, PageSize: 100, Search: keyName,
-	})
+	keyName := stableUpstreamKeyName(channel.ID, route.SourceGroupID, route.SourceGroupName)
+	selected, _, err := a.ensureRouteKeyCandidateLocked(ctx, channel, sourceGroup, keyName)
 	if err != nil {
-		return 0, "", "", err
+		return "", err
 	}
-	var key *connector.APIKey
-	key = findAPIKeyByName(page.Items, keyName)
-
-	// 全量页再找：统一名 / 路由上已记的 key id / 旧名
-	if key == nil {
-		page, err = a.ChannelAPI.ListAPIKeys(ctx, route.SourceChannelID, connector.APIKeyQuery{Page: 1, PageSize: 100})
-		if err != nil {
-			return 0, "", "", err
-		}
-		key = findAPIKeyByName(page.Items, keyName)
-		if key == nil && route.SourceAPIKeyID > 0 {
-			key = findAPIKeyByID(page.Items, route.SourceAPIKeyID)
-		}
-		if key == nil && legacyName != "" && legacyName != keyName {
-			key = findAPIKeyByName(page.Items, legacyName)
-		}
-	}
-
-	groupName := strings.TrimSpace(route.SourceGroupName)
-	if key != nil {
-		// 复用已有 Key：统一改名为稳定名，并同步源分组绑定
-		name := keyName
-		updated, err := a.ChannelAPI.UpdateAPIKey(ctx, route.SourceChannelID, key.ID, connector.APIKeyUpdateRequest{
-			Name:           &name,
-			Group:          stringPtrOrNil(groupName),
-			GroupID:        route.SourceGroupID,
-			UnlimitedQuota: unlimitedQuota,
-			ExpiredTime:    neverExpire,
-		})
-		if err != nil {
-			return 0, "", "", err
-		}
-		key = updated
-	} else {
-		key, err = a.ChannelAPI.CreateAPIKey(ctx, route.SourceChannelID, connector.APIKeyCreateRequest{
-			Name:           keyName,
-			Group:          groupName,
-			GroupID:        route.SourceGroupID,
-			UnlimitedQuota: unlimitedQuota,
-			ExpiredTime:    neverExpire,
-		})
-		if err != nil {
-			return 0, "", "", err
-		}
-	}
-	secret, err = a.ChannelAPI.RevealAPIKey(ctx, route.SourceChannelID, key.ID)
-	if err != nil {
-		return 0, "", "", err
-	}
-	return key.ID, keyName, secret, nil
+	return a.revealValidatedRouteKey(ctx, channel.ID, selected.ID)
 }
 
 // ClearRoutePause 清除路由暂停。

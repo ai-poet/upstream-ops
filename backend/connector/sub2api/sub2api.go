@@ -614,19 +614,38 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 	if err != nil {
 		return nil, fmt.Errorf("sub2api api keys: %w", err)
 	}
-	var raw struct {
-		Items    []sub2APIKey `json:"items"`
-		Total    int64        `json:"total"`
-		Page     int          `json:"page"`
-		PageSize int          `json:"page_size"`
-		Pages    int          `json:"pages"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	env, err := connector.ParseAPIKeyPageEnvelope(body, page, pageSize)
+	if err != nil {
 		return nil, fmt.Errorf("sub2api api keys decode: %w", err)
 	}
-	groups, _ := c.sub2APIGroupMap(ctx, ch, session)
-	items := make([]connector.APIKey, 0, len(raw.Items))
-	for _, item := range raw.Items {
+	malformed := env.Malformed
+	var rawItems []sub2APIKey
+	if env.HasItems {
+		rawObjects, itemsMalformed, err := connector.ValidateAPIKeyItemsRaw(env.RawItems, connector.APIKeyItemValidation{
+			ValidateOptionalGroupID: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sub2api api keys decode: %w", err)
+		}
+		if itemsMalformed {
+			malformed = true
+		}
+		rawItems = make([]sub2APIKey, 0, len(rawObjects))
+		for _, rawObj := range rawObjects {
+			var item sub2APIKey
+			if err := json.Unmarshal(rawObj, &item); err != nil {
+				malformed = true
+				continue
+			}
+			rawItems = append(rawItems, item)
+		}
+	}
+	var groups map[int64]connector.APIKeyGroup
+	if len(rawItems) > 0 {
+		groups, _ = c.sub2APIGroupMap(ctx, ch, session)
+	}
+	items := make([]connector.APIKey, 0, len(rawItems))
+	for _, item := range rawItems {
 		key := item.toConnector()
 		if key.GroupID != nil {
 			if g, ok := groups[*key.GroupID]; ok {
@@ -637,21 +656,13 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 		}
 		items = append(items, key)
 	}
-	if raw.Page <= 0 {
-		raw.Page = page
-	}
-	if raw.PageSize <= 0 {
-		raw.PageSize = pageSize
-	}
-	if raw.Pages <= 0 {
-		raw.Pages = pagesFromTotal(raw.Total, raw.PageSize)
-	}
 	return &connector.APIKeyPage{
-		Items:    items,
-		Total:    raw.Total,
-		Page:     raw.Page,
-		PageSize: raw.PageSize,
-		Pages:    raw.Pages,
+		Items:     items,
+		Total:     env.Total,
+		Page:      env.Page,
+		PageSize:  env.PageSize,
+		Pages:     env.Pages,
+		Malformed: malformed,
 	}, nil
 }
 
@@ -755,6 +766,12 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	var raw sub2APIKey
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return "", fmt.Errorf("sub2api reveal api key data: %w", err)
+	}
+	if raw.ID <= 0 || raw.ID != id {
+		return "", fmt.Errorf("sub2api 返回的密钥 ID 不匹配（期望 %d，实际 %d）", id, raw.ID)
+	}
+	if status := strings.TrimSpace(raw.Status); status != "" && normalizeSub2APIKeyStatus(status) != "active" {
+		return "", fmt.Errorf("sub2api 密钥 #%d 当前状态不可用（%s）", id, normalizeSub2APIKeyStatus(status))
 	}
 	if strings.TrimSpace(raw.Key) == "" {
 		return "", errors.New("sub2api 未返回完整密钥")
