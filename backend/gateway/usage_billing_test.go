@@ -2,17 +2,21 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway/pricing"
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/gin-gonic/gin"
 )
 
 // latestUsage 最近一条用量日志（流式请求的用量可能在回包后才写入，稍等）。
@@ -393,4 +397,166 @@ func TestE2E_ExtendedUsageLogSnapshotsAndEndpointTruncation(t *testing.T) {
 	if len([]rune(ug.InboundEndpoint)) > 128 || len([]rune(ug.UpstreamEndpoint)) > 128 {
 		t.Fatalf("endpoint not truncated: in=%d up=%d", len([]rune(ug.InboundEndpoint)), len([]rune(ug.UpstreamEndpoint)))
 	}
+}
+
+func TestRecordUsage_CollectorDeepCopyAndNilReposSafe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rt := &Runtime{core: &core{Pricing: pricing.NewCatalog(nil)}} // Usage == nil, Keys == nil
+
+	srcGroupID := int64(42)
+	cooldown := time.Now().Add(5 * time.Minute).Truncate(time.Second)
+	wantCooldown := cooldown
+	firstToken := int64(123)
+
+	var got storage.GatewayUsageLog
+	var called bool
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx := WithUsageCollector(context.Background(), func(snap storage.GatewayUsageLog) {
+		called = true
+		got = snap
+		// 修改回调拿到的指针，验证与原数据完全隔离
+		if snap.SourceGroupID != nil {
+			*snap.SourceGroupID = 999
+		}
+		if snap.CooldownUntil != nil {
+			*snap.CooldownUntil = snap.CooldownUntil.Add(time.Hour)
+		}
+		if snap.FirstTokenMS != nil {
+			*snap.FirstTokenMS = 888
+		}
+	})
+	c.Request = req.WithContext(ctx)
+
+	rt.recordUsage(c, usageRecord{
+		key:            &storage.GatewayKey{ID: 7},
+		group:          &storage.GatewayGroup{ID: 3},
+		route:          &storage.GatewayRoute{ID: 11, SourceGroupID: &srcGroupID, SourceGroupName: "grp"},
+		requestID:      "req_collector_test",
+		requestedModel: "gpt-4o",
+		upstreamModel:  "gpt-4o",
+		rate:           1,
+		billingRate:    1,
+		upstreamKind:   protocol.KindOpenAIChat,
+		meta: usageRecordMeta{
+			InboundEndpoint: "/v1/chat/completions",
+			CooldownUntil:   &cooldown,
+			Attempt:         1,
+		},
+		usageOutcome: usageOutcome{
+			tokens:       pricing.UsageTokens{InputTokens: 100, OutputTokens: 50},
+			status:       http.StatusOK,
+			success:      true,
+			firstTokenMS: &firstToken,
+		},
+	})
+
+	if !called {
+		t.Fatal("usage collector was not invoked")
+	}
+	if srcGroupID != 42 || firstToken != 123 || !cooldown.Equal(wantCooldown) {
+		t.Fatalf("caller pointers mutated: srcGroupID=%d firstToken=%d cooldown=%v want=%v", srcGroupID, firstToken, cooldown, wantCooldown)
+	}
+	if got.SourceGroupID == &srcGroupID || got.CooldownUntil == &cooldown || got.FirstTokenMS == &firstToken {
+		t.Fatal("collector snapshot shared pointers with caller")
+	}
+}
+
+func TestE2E_UncommittedStreamFailurePreservesTokensAndZeroActualCost(t *testing.T) {
+	t.Run("pre-output responses failed keeps tokens and standard cost with actual_cost=0", func(t *testing.T) {
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n"+
+					"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"status\":\"failed\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}}\n\n")
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}\n\n"+
+					"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"+
+					"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n")
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryCount = 0
+			g.FailoverEnabled = true
+			g.FailoverMax = 1
+		},
+			e2eRouteSpec{Upstream: upA, Protocol: "openai_responses", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "openai_responses", Weight: 1},
+		)
+		prices := storage.NewModelPriceOverrides(openGatewayTestDB(t))
+		if err := prices.Upsert(&storage.ModelPriceOverride{
+			ModelName:           "resp-fail-tok",
+			BillingMode:         "token",
+			InputPricePerToken:  1e-6,
+			OutputPricePerToken: 2e-6,
+			Enabled:             true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.svc.Pricing = pricing.NewCatalog(prices)
+
+		w := h.do(http.MethodPost, "/v1/responses", `{"model":"resp-fail-tok","stream":true,"input":"hi"}`, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"delta":"ok"`) {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err != nil || len(page.Items) != 2 {
+			t.Fatalf("usage items=%d err=%v", len(page.Items), err)
+		}
+		var failLog, okLog storage.GatewayUsageLog
+		for _, it := range page.Items {
+			if it.Attempt == 1 {
+				failLog = it.GatewayUsageLog
+			} else if it.Attempt == 2 {
+				okLog = it.GatewayUsageLog
+			}
+		}
+		if failLog.Success || failLog.InputTokens != 200 || failLog.OutputTokens != 40 {
+			t.Fatalf("failed attempt tokens lost: %+v", failLog)
+		}
+		wantFailStd := 200*1e-6 + 40*2e-6
+		if math.Abs(failLog.TotalCost-wantFailStd) > 1e-12 || failLog.ActualCost != 0 {
+			t.Fatalf("failed attempt cost = total:%v actual:%v, want total:%v actual:0", failLog.TotalCost, failLog.ActualCost, wantFailStd)
+		}
+		if !okLog.Success || okLog.ActualCost <= 0 {
+			t.Fatalf("success attempt log = %+v", okLog)
+		}
+	})
+
+	t.Run("uncommitted responses EOF after held event with usage preserves tokens", func(t *testing.T) {
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":150,\"output_tokens\":25}}}\n\n")
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryEnabled = false
+		}, e2eRouteSpec{Upstream: upA, Protocol: "openai_responses", Weight: 1})
+		prices := storage.NewModelPriceOverrides(openGatewayTestDB(t))
+		if err := prices.Upsert(&storage.ModelPriceOverride{
+			ModelName:           "resp-eof-tok",
+			BillingMode:         "token",
+			InputPricePerToken:  1e-6,
+			OutputPricePerToken: 2e-6,
+			Enabled:             true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.svc.Pricing = pricing.NewCatalog(prices)
+
+		w := h.do(http.MethodPost, "/v1/responses", `{"model":"resp-eof-tok","stream":true,"input":"hi"}`, nil)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d body=%s, want 502", w.Code, w.Body.String())
+		}
+		u := latestUsage(t, h)
+		if u.Success || u.InputTokens != 150 || u.OutputTokens != 25 || u.TotalCost <= 0 || u.ActualCost != 0 {
+			t.Fatalf("EOF failed attempt usage = %+v", u)
+		}
+	})
 }

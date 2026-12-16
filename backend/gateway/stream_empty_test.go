@@ -49,6 +49,8 @@ func TestForwardStream_EmptyStreamFailsWithoutCommit(t *testing.T) {
 		{"passthrough chat ping", "relaykit", ": PING\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"passthrough chat empty", "relaykit", "", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"passthrough event ping only", "relaykit", "event: ping\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
+		{"passthrough anthropic ping frame", "relaykit", "event: ping\ndata: {\"type\":\"ping\"}\n\n", protocol.KindAnthropic, protocol.KindAnthropic, false},
+		{"passthrough anthropic ping with spaces", "relaykit", "event: ping\ndata: {\"type\": \"ping\"}\n\n", protocol.KindAnthropic, protocol.KindAnthropic, false},
 		{"passthrough id and retry only", "relaykit", "id: 1\nretry: 1000\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"passthrough empty data only", "relaykit", "data:\n\ndata:   \n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
 		{"passthrough done only", "relaykit", "data: [DONE]\n\n", protocol.KindOpenAIChat, protocol.KindOpenAIChat, false},
@@ -146,6 +148,9 @@ func TestSSEBodyHasData(t *testing.T) {
 	if sseBodyHasData([]byte(": PING\n\ndata: [DONE]\n\n")) {
 		t.Fatal("ping and [DONE] only must count as empty")
 	}
+	if sseBodyHasData([]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")) {
+		t.Fatal("anthropic ping event only must count as empty")
+	}
 	if !sseBodyHasData([]byte("event: x\ndata: {\"a\":1}\n\n")) {
 		t.Fatal("data event must count")
 	}
@@ -203,6 +208,8 @@ func TestSSEEventHasDataPayload(t *testing.T) {
 		nil,
 		{": PING"},
 		{"event: ping"},
+		{"event: ping", `data: {"type":"ping"}`},
+		{`data: {"type": "ping"}`},
 		{"id: 1", "retry: 3000"},
 		{"data:"},
 		{"data:   "},
@@ -310,6 +317,10 @@ func TestEmptyStreamJSONErrorStatus(t *testing.T) {
 		{"gemini resource_exhausted", `{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}`, 429, true},
 		{"gemini array unauthenticated", `[{"error":{"message":"bad key","status":"UNAUTHENTICATED"}}]`, 401, true},
 		{"unknown error defaults 502", `{"error":{"message":"mystery","type":"server_mystery"}}`, 502, true},
+		{"truncated >2048B json insufficient_quota", `{"error":{"type":"insufficient_quota","message":"` + strings.Repeat("x", maxNonSSEErrorText), 429, true},
+		{"truncated >2048B anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"` + strings.Repeat("y", maxNonSSEErrorText), 529, true},
+		{"truncated >2048B gemini numeric 429", `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"` + strings.Repeat("z", maxNonSSEErrorText), 429, true},
+		{"truncated >2048B non-error json", `{"ok":true,"data":"` + strings.Repeat("a", maxNonSSEErrorText), 0, false},
 		{"non-error json", `{"ok":true}`, 0, false},
 		{"plain text", `service unavailable`, 0, false},
 	}
@@ -408,6 +419,131 @@ func TestE2E_EmptyStreamJSONErrorClassificationAndSanitization(t *testing.T) {
 		}
 		if !strings.Contains(w.Body.String(), "invalid temperature") || strings.Contains(w.Body.String(), "sk-secret") {
 			t.Fatalf("client body = %q", w.Body.String())
+		}
+	})
+
+	t.Run("message secrets redacted in client body and usage error detail/body", func(t *testing.T) {
+		secretMsg := "auth failed: Authorization: Bearer top-secret-jwt, Bearer x, key sk-secret12345, nap_token9999, https://alice:hunter2@proxy.internal/v1?api_key=k1&key=k2&token=t3, x-goog-api-key: AIzaSySecretKey99"
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"`+secretMsg+`"}}`)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryEnabled = false
+			g.FailoverOn4xx = false
+		}, e2eRouteSpec{Upstream: upA, Protocol: "openai_chat", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/chat/completions", chatReq, nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%q, want 400", w.Code, w.Body.String())
+		}
+		clientBody := w.Body.String()
+		if !strings.Contains(clientBody, "auth failed") {
+			t.Fatalf("readable error context lost: %q", clientBody)
+		}
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("usage items=%d err=%v", len(page.Items), err)
+		}
+		u := page.Items[0].GatewayUsageLog
+		for _, secret := range []string{"top-secret-jwt", "Bearer x", "sk-secret12345", "nap_token9999", "alice:hunter2", "api_key=k1", "key=k2", "token=t3", "AIzaSySecretKey99"} {
+			if strings.Contains(clientBody, secret) {
+				t.Fatalf("secret %q leaked in client body: %q", secret, clientBody)
+			}
+			if strings.Contains(u.ErrorMessage, secret) || strings.Contains(u.ErrorDetail, secret) || strings.Contains(u.UpstreamErrorBody, secret) {
+				t.Fatalf("secret %q leaked in usage log: msg=%q detail=%q body=%q", secret, u.ErrorMessage, u.ErrorDetail, u.UpstreamErrorBody)
+			}
+		}
+	})
+
+	t.Run("oversized >2048B JSON error classified and never echoes raw truncated text", func(t *testing.T) {
+		padding := strings.Repeat("PADDING_SEGMENT_", 200)
+		oversized := `{"error":{"type":"invalid_request_error","message":"prompt rejected for sk-secret999 ` + padding + `"}}`
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, oversized)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryEnabled = false
+			g.FailoverOn4xx = false
+		}, e2eRouteSpec{Upstream: upA, Protocol: "openai_chat", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/chat/completions", chatReq, nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%q, want 400", w.Code, w.Body.String())
+		}
+		_, msg, _ := extractUpstreamError(w.Body.Bytes())
+		if !strings.Contains(msg, "prompt rejected") || strings.Contains(msg, "sk-secret999") {
+			t.Fatalf("sanitized message = %q", msg)
+		}
+		if len(msg) > maxSafeEmptyStreamErrorBytes {
+			t.Fatalf("message len=%d exceeds %d", len(msg), maxSafeEmptyStreamErrorBytes)
+		}
+		if len(w.Body.Bytes()) > 1024 {
+			t.Fatalf("oversized raw body echoed to client: len=%d", len(w.Body.Bytes()))
+		}
+	})
+
+	t.Run("oversized non-JSON non-SSE text does not leak raw body to client", func(t *testing.T) {
+		rawHTML := "<html>502 upstream proxy error Authorization: Bearer leak-tok sk-leak999 " + strings.Repeat("Z", 3000) + "</html>"
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, rawHTML)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.RetryEnabled = false
+		}, e2eRouteSpec{Upstream: upA, Protocol: "openai_chat", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/chat/completions", chatReq, nil)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d body=%q, want 502", w.Code, w.Body.String())
+		}
+		clientBody := w.Body.String()
+		for _, forbidden := range []string{"<html>", "leak-tok", "sk-leak999", "ZZZZZZ"} {
+			if strings.Contains(clientBody, forbidden) {
+				t.Fatalf("raw fragment %q leaked to client: %q", forbidden, clientBody)
+			}
+		}
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("usage items=%d err=%v", len(page.Items), err)
+		}
+		u := page.Items[0].GatewayUsageLog
+		for _, secret := range []string{"leak-tok", "sk-leak999"} {
+			if strings.Contains(u.ErrorDetail, secret) || strings.Contains(u.UpstreamErrorBody, secret) {
+				t.Fatalf("secret %q leaked in usage log: detail=%q body=%q", secret, u.ErrorDetail, u.UpstreamErrorBody)
+			}
+		}
+	})
+
+	t.Run("anthropic ping-only stream does not commit and fails over", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		upA := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+		})
+		upB := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"+
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"+
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"+
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		})
+		h := newE2E(t, nil,
+			e2eRouteSpec{Upstream: upA, Protocol: "anthropic", Weight: 2},
+			e2eRouteSpec{Upstream: upB, Protocol: "anthropic", Weight: 1})
+		w := h.do(http.MethodPost, "/v1/messages",
+			`{"model":"claude-sonnet-4-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"text":"ok"`) {
+			t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+		}
+		if aCalls.Load() == 0 || bCalls.Load() != 1 {
+			t.Fatalf("calls a=%d b=%d, want failover from ping-only route A to B", aCalls.Load(), bCalls.Load())
 		}
 	})
 }

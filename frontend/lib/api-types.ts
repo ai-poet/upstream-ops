@@ -1105,6 +1105,9 @@ export interface GatewayPriceSyncResult {
   changed: boolean
   hash?: string
   synced_at?: string
+  litellm_synced?: boolean
+  litellm_changed?: boolean
+  litellm_error?: string
   models_dev_models?: number
   models_dev_synced?: boolean
   models_dev_changed?: boolean

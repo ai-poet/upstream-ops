@@ -462,10 +462,20 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 			return nil, fmt.Errorf("准备上游密钥失败: %w", err)
 		}
 	}
-	models, err := a.fetchUpstreamModelsForProtocol(
+	target := &upstreamTarget{
+		APIKey:   secret,
+		Channel:  ch,
+		Provider: provider,
+	}
+	if provider != nil {
+		target.BaseURL = strings.TrimRight(provider.BaseURL, "/")
+		target.Channel = nil
+	} else if ch != nil {
+		target.BaseURL = strings.TrimRight(ch.SiteURL, "/")
+	}
+	models, err := a.fetchUpstreamModelsForTarget(
 		ctx,
-		ch,
-		secret,
+		target,
 		a.resolveAdminUserAgent(group, &route),
 		routeUpstreamProtocol(&route, provider),
 	)

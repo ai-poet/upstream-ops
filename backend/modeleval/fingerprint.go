@@ -62,16 +62,53 @@ func hasFingerprintCase(cases []storage.ModelEvalCase) bool {
 	return false
 }
 
-// preflightCheck 启动前验证 dubias 参考数据可用，避免先产生上游调用费用后再因缺数据失败。
-func preflightCheck(ctx context.Context) error {
+type dubiasSnapshot struct {
+	loader      *DubiasLoader
+	detector    *lmfpd.Detector
+	detectorSHA string
+}
+
+type dubiasSnapshotCtxKey struct{}
+
+// withDubiasSnapshot 把预检时固定的 dubias loader / detector 快照放进运行上下文，
+// 避免运行期间全局 loader 被热替换或清空后影响本次评分一致性。
+func withDubiasSnapshot(ctx context.Context, snap *dubiasSnapshot) context.Context {
+	if snap == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dubiasSnapshotCtxKey{}, snap)
+}
+
+func dubiasSnapshotFrom(ctx context.Context) *dubiasSnapshot {
+	if ctx == nil {
+		return nil
+	}
+	snap, _ := ctx.Value(dubiasSnapshotCtxKey{}).(*dubiasSnapshot)
+	return snap
+}
+
+// preflightFingerprintSnapshot 启动前验证 dubias 参考数据可用并返回本次运行固定的 loader/detector 快照，
+// 避免先产生上游调用费用后再因缺数据失败或运行期间被热替换导致不一致。
+func preflightFingerprintSnapshot(ctx context.Context) (*dubiasSnapshot, error) {
 	loader := currentDubiasLoader()
 	if loader == nil {
-		return fmt.Errorf("%w：未配置 modelEval.dubias", ErrDubiasDataMissing)
+		return nil, fmt.Errorf("%w：未配置 modelEval.dubias", ErrDubiasDataMissing)
 	}
-	if _, err := loader.Detector(ctx); err != nil {
-		return err
+	det, err := loader.Detector(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return &dubiasSnapshot{
+		loader:      loader,
+		detector:    det,
+		detectorSHA: loader.DetectorSHA256(),
+	}, nil
+}
+
+// preflightCheck 启动前验证 dubias 参考数据可用，避免先产生上游调用费用后再因缺数据失败。
+func preflightCheck(ctx context.Context) error {
+	_, err := preflightFingerprintSnapshot(ctx)
+	return err
 }
 
 // FingerprintExpect 计划中的指纹期望。
@@ -177,8 +214,11 @@ func (fingerprintJudge) ValidateConfig(raw json.RawMessage) error {
 	return htmlJudge{}.ValidateConfig(raw)
 }
 
-// Judge 用 SDK 的 Analyze 评分（不改写评分逻辑）；数据缺失或无法评分返回错误，不会静默通过。
+// Judge 用 SDK 的 Analyze 评分（不改写评分逻辑）；优先使用预检快照，数据缺失或无法评分返回错误，不会静默通过。
 func (fingerprintJudge) Judge(ctx context.Context, _ *storage.ModelEvalCase, outs []ModelOutput) (Verdict, error) {
+	if snap := dubiasSnapshotFrom(ctx); snap != nil && snap.detector != nil {
+		return judgeFingerprint(snap.detector, snap.detectorSHA, outs, fingerprintExpectFrom(ctx))
+	}
 	loader := currentDubiasLoader()
 	if loader == nil {
 		return Verdict{}, fmt.Errorf("%w：未配置 modelEval.dubias", ErrDubiasDataMissing)

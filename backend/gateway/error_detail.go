@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -65,14 +66,17 @@ func (rt *Runtime) buildUpstreamErrorInfoCfg(
 	info := usageErrorInfo{}
 	headerJSON := formatDebugHeaders(respHeaders, cfg.UsageErrorHeadersJSONBytes, cfg.UsageErrorHeaderValueRunes)
 	headerPlain := formatHeadersPlain(respHeaders, cfg.UsageErrorHeaderValueRunes)
-	bodyText := truncateBytesForLog(respBody, cfg.UsageErrorBodyBytes)
-	bodySnippet := rt.extractUpstreamErrorSnippet(respBody)
+	redactedBody := []byte(redactSensitiveText(string(respBody)))
+	safeURL := redactSensitiveText(upstreamURL)
+	bodyText := truncateBytesForLog(redactedBody, cfg.UsageErrorBodyBytes)
+	bodySnippet := redactSensitiveText(rt.extractUpstreamErrorSnippet(redactedBody))
 
 	if fwdErr != nil {
+		safeErr := redactSensitiveText(fwdErr.Error())
 		info.Type = "transport"
-		info.Summary = fwdErr.Error()
+		info.Summary = safeErr
 		var b strings.Builder
-		fmt.Fprintf(&b, "transport error\nmethod: %s\nurl: %s\nerror: %s\n", method, upstreamURL, fwdErr.Error())
+		fmt.Fprintf(&b, "transport error\nmethod: %s\nurl: %s\nerror: %s\n", method, safeURL, safeErr)
 		if status > 0 {
 			fmt.Fprintf(&b, "partial_status: %d\n", status)
 		}
@@ -93,7 +97,7 @@ func (rt *Runtime) buildUpstreamErrorInfoCfg(
 		info.Summary = fmt.Sprintf("HTTP %d", status)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "upstream HTTP error\nmethod: %s\nurl: %s\nstatus: %d\n", method, upstreamURL, status)
+	fmt.Fprintf(&b, "upstream HTTP error\nmethod: %s\nurl: %s\nstatus: %d\n", method, safeURL, status)
 	if ct := respHeaders.Get("Content-Type"); ct != "" {
 		fmt.Fprintf(&b, "content_type: %s\n", ct)
 	}
@@ -323,4 +327,52 @@ func truncateRunes(str string, max int) string {
 		return str
 	}
 	return string(r[:max]) + "…"
+}
+
+// truncateBytesUTF8 按字节上限截断字符串，保证 UTF-8 合法且总长度不超过 maxBytes。
+func truncateBytesUTF8(str string, maxBytes int) string {
+	str = strings.TrimSpace(str)
+	if maxBytes <= 0 || len(str) <= maxBytes {
+		return str
+	}
+	const ellipsis = "…"
+	limit := maxBytes
+	if maxBytes > len(ellipsis) {
+		limit = maxBytes - len(ellipsis)
+	}
+	cut := str[:limit]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	if maxBytes > len(ellipsis) {
+		return strings.TrimSpace(cut) + ellipsis
+	}
+	return cut
+}
+
+var (
+	reSensitiveURLUserinfo = regexp.MustCompile(`(?i)\b(https?|wss?|socks5h?)://[^/\s:@]+(?::[^/\s@]+)?@`)
+	reSensitiveAuthHeader  = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization)\s*:\s*(?:bearer|basic)\s+[^\s,;'"}\]\[]+`)
+	reSensitiveJSONSecret  = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|x-goog-api-key|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|token|secret|password|cookie|set-cookie|raw_secret|debug_header)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)`)
+	reSensitiveHeaderKV    = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-goog-api-key|x-api-key|api-key|cookie|set-cookie)\s*[:=]\s*"?[^\s,;'"}\]\[]+"?`)
+	reSensitiveBearer      = regexp.MustCompile(`(?i)\bbearer\s+[^\s,;'"}\]\[]+`)
+	reSensitiveQueryParam  = regexp.MustCompile(`(?i)((?:[?&;,(\s]|^)(?:api[_-]?key|x-goog-api-key|x-api-key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|token|key)\s*=\s*)([^&\s;,'"\)\]\[]+)`)
+	reSensitiveKeyPrefix   = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9._-]{3,}|nap_[A-Za-z0-9._-]{3,}|AIza[0-9A-Za-z._-]{6,})`)
+)
+
+// redactSensitiveText 统一脱敏错误消息、错误详情与落库上游错误体里的敏感凭证片段：
+// Authorization/Bearer、x-goog-api-key/x-api-key/api-key/Cookie、URL userinfo、
+// 常见查询/键值参数（api_key/key/token/secret）与常见密钥前缀（sk- / nap_ / AIza）。
+func redactSensitiveText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = reSensitiveURLUserinfo.ReplaceAllString(s, "${1}://[redacted]@")
+	s = reSensitiveAuthHeader.ReplaceAllString(s, "${1}: [redacted]")
+	s = reSensitiveJSONSecret.ReplaceAllString(s, "${1}[redacted]${3}")
+	s = reSensitiveHeaderKV.ReplaceAllString(s, "${1}: [redacted]")
+	s = reSensitiveBearer.ReplaceAllString(s, "Bearer [redacted]")
+	s = reSensitiveQueryParam.ReplaceAllString(s, "${1}[redacted]")
+	s = reSensitiveKeyPrefix.ReplaceAllString(s, "[redacted]")
+	return s
 }

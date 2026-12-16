@@ -449,16 +449,19 @@ func (c *Catalog) sync() error {
 // ErrSyncDisabled 远程价目同步关闭（pricing.enabled=false 或没配 remoteURL）。
 var ErrSyncDisabled = errors.New("remote pricing sync is disabled")
 
-// SyncResult 一次手动同步的结果。
+// SyncResult 一次手动同步的结果（同时保留 LiteLLM 与 models.dev 独立状态）。
 type SyncResult struct {
 	Models           int       `json:"models"`  // 同步后 LiteLLM 价目表里的模型条目数
 	Changed          bool      `json:"changed"` // 远程有新版本并已下载（LiteLLM 或 models.dev 任一变化）
 	Hash             string    `json:"hash"`
 	SyncedAt         time.Time `json:"synced_at"`
-	ModelsDevModels  int       `json:"models_dev_models,omitempty"`  // 同步后 models.dev 索引里的模型条目数
-	ModelsDevSynced  bool      `json:"models_dev_synced,omitempty"`  // 本次是否成功完成 models.dev 条件同步
-	ModelsDevChanged bool      `json:"models_dev_changed,omitempty"` // models.dev 是否有更新（非 304）
-	ModelsDevError   string    `json:"models_dev_error,omitempty"`   // models.dev 同步失败时的错误摘要
+	LiteLLMSynced    bool      `json:"litellm_synced,omitempty"`    // 本次是否成功完成 LiteLLM 同步
+	LiteLLMChanged   bool      `json:"litellm_changed,omitempty"`   // LiteLLM 是否有更新
+	LiteLLMError     string    `json:"litellm_error,omitempty"`     // LiteLLM 同步失败时的错误摘要
+	ModelsDevModels  int       `json:"models_dev_models,omitempty"` // 同步后 models.dev 索引里的模型条目数
+	ModelsDevSynced  bool      `json:"models_dev_synced,omitempty"` // 本次是否成功完成 models.dev 条件同步
+	ModelsDevChanged bool      `json:"models_dev_changed,omitempty"`
+	ModelsDevError   string    `json:"models_dev_error,omitempty"` // models.dev 同步失败时的错误摘要
 }
 
 // SyncNow 立即检查远程价目表（LiteLLM 与 models.dev）：有更新就下载并热更新，没变就沿用当前表。
@@ -519,11 +522,16 @@ func (c *Catalog) SyncNow() (SyncResult, error) {
 		Changed:          liteChanged || mdChanged,
 		Hash:             c.hash,
 		SyncedAt:         time.Now(),
+		LiteLLMSynced:    hasRemote && liteErr == nil,
+		LiteLLMChanged:   liteChanged,
 		ModelsDevModels:  len(c.modelsDev),
 		ModelsDevSynced:  hasModelsDev && mdErr == nil,
 		ModelsDevChanged: mdChanged,
 	}
 	c.mu.RUnlock()
+	if liteErr != nil {
+		res.LiteLLMError = liteErr.Error()
+	}
 	if mdErr != nil {
 		res.ModelsDevError = mdErr.Error()
 	}
@@ -531,7 +539,7 @@ func (c *Catalog) SyncNow() (SyncResult, error) {
 	if liteErr != nil && mdErr != nil {
 		return res, fmt.Errorf("litellm: %w; models.dev: %v", liteErr, mdErr)
 	}
-	if liteErr != nil {
+	if liteErr != nil && !res.ModelsDevSynced {
 		return res, liteErr
 	}
 	if !hasRemote && mdErr != nil {

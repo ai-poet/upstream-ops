@@ -130,20 +130,11 @@ func (s *Service) firstUpstreamModel(ctx context.Context, group *storage.Gateway
 	if err != nil {
 		return ""
 	}
-	ch := target.Channel
-	if ch == nil {
-		// 直连渠道：用 provider base 拉
-		ch = &storage.Channel{
-			SiteURL:      target.BaseURL,
-			ProxyEnabled: target.Provider != nil && target.Provider.ProxyEnabled,
-		}
-	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	models, err := s.fetchUpstreamModelsForProtocol(
+	models, err := s.fetchUpstreamModelsForTarget(
 		fetchCtx,
-		ch,
-		target.APIKey,
+		target,
 		s.resolveAdminUserAgent(group, &route),
 		routeUpstreamProtocol(&route, target.Provider),
 	)

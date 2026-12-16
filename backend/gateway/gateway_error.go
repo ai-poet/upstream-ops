@@ -62,6 +62,8 @@ func writeError(c *gin.Context, kind protocolKind, e *gatewayError) {
 			} else {
 				msg = fmt.Sprintf("upstream returned status %d", e.status)
 			}
+		} else {
+			msg = redactSensitiveText(msg)
 		}
 		_ = writeStreamTerminalError(c, kind, typ, msg)
 		return
@@ -82,7 +84,7 @@ func writeError(c *gin.Context, kind protocolKind, e *gatewayError) {
 		_, _ = c.Writer.Write(injectUpstreamOpsRequestID(e.body, reqID))
 		return
 	}
-	obj := clientErrorObject(kind, e.typ, e.msg, e.status)
+	obj := clientErrorObject(kind, e.typ, redactSensitiveText(e.msg), e.status)
 	obj[jsonKeyUpstreamOpsRequestID] = reqID
 	c.JSON(e.status, obj)
 }

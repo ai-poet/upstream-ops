@@ -22,7 +22,6 @@ func (rt *Runtime) buildUpstreamHTTPRequest(ctx context.Context, call upstreamCa
 	if target == nil {
 		return nil, errors.New("upstream target is nil")
 	}
-	apiKey := target.APIKey
 	fullURL := joinUpstreamURL(target.BaseURL, call.path)
 
 	upKind := protocol.NormalizeKind(call.kind)
@@ -61,6 +60,21 @@ func (rt *Runtime) buildUpstreamHTTPRequest(ctx context.Context, call upstreamCa
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	applyUpstreamAuthAndHeaders(req.Header, target, upKind)
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	return req, nil
+}
+
+// applyUpstreamAuthAndHeaders 按上游协议与直连 Provider 鉴权风格写入密钥头、Provider 自定义头与 UA 覆盖。
+// 转发（buildUpstreamHTTPRequest）与上游模型发现（/v1/models、/v1beta/models）共用。
+func applyUpstreamAuthAndHeaders(h http.Header, target *upstreamTarget, upKind protocolKind) {
+	if h == nil || target == nil {
+		return
+	}
+	apiKey := target.APIKey
+	upKind = protocol.NormalizeKind(upKind)
 	authStyle := storage.GatewayProviderAuthBoth
 	if target.Provider != nil {
 		authStyle = normalizeProviderAuthStyle(target.Provider.AuthStyle)
@@ -72,24 +86,24 @@ func (rt *Runtime) buildUpstreamHTTPRequest(ctx context.Context, call upstreamCa
 	}
 	switch authStyle {
 	case storage.GatewayProviderAuthBearer:
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		h.Set("Authorization", "Bearer "+apiKey)
 	case storage.GatewayProviderAuthXAPIKey:
-		req.Header.Set(keyHeader, apiKey)
+		h.Set(keyHeader, apiKey)
 	default:
 		if upKind == protocol.KindGemini {
 			// Google 原生端点会把 Authorization: Bearer 当 OAuth 令牌校验，API key 放这里会被拒成 401；
 			// 默认只发 x-goog-api-key（要 Bearer 的上游可把鉴权方式显式设为 bearer）
-			req.Header.Set(keyHeader, apiKey)
+			h.Set(keyHeader, apiKey)
 			break
 		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		h.Set("Authorization", "Bearer "+apiKey)
 		if upKind == protocol.KindAnthropic {
-			req.Header.Set(keyHeader, apiKey)
+			h.Set(keyHeader, apiKey)
 		}
 	}
 	if upKind == protocol.KindAnthropic {
-		if req.Header.Get("anthropic-version") == "" {
-			req.Header.Set("anthropic-version", "2023-06-01")
+		if h.Get("anthropic-version") == "" {
+			h.Set("anthropic-version", "2023-06-01")
 		}
 	}
 	if target.Provider != nil && strings.TrimSpace(target.Provider.ExtraHeadersJSON) != "" {
@@ -97,7 +111,7 @@ func (rt *Runtime) buildUpstreamHTTPRequest(ctx context.Context, call upstreamCa
 		if json.Unmarshal([]byte(target.Provider.ExtraHeadersJSON), &extra) == nil {
 			for hk, hv := range extra {
 				if strings.TrimSpace(hk) != "" && strings.TrimSpace(hv) != "" {
-					req.Header.Set(hk, hv)
+					h.Set(hk, hv)
 				}
 			}
 		}
@@ -105,12 +119,8 @@ func (rt *Runtime) buildUpstreamHTTPRequest(ctx context.Context, call upstreamCa
 	// 组+路由 UA 策略：非空则覆盖客户端/ExtraHeaders 中的 UA；空则保持透传。
 	// 转发 / 模型测试 / 拉模型共用 resolve（见 applyRouteUserAgent）。
 	if ua := strings.TrimSpace(target.UserAgentOverride); ua != "" {
-		req.Header.Set("User-Agent", ua)
+		h.Set("User-Agent", ua)
 	}
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
-	}
-	return req, nil
 }
 
 // errClientDisconnected 客户端主动断开/取消；已 commit 时仍会 drain 上游以同步 usage。

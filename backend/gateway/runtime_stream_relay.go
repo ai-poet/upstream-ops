@@ -77,6 +77,7 @@ type sseLine struct {
 func (s *streamRelay) firstTokenTimedOut() streamAttemptResult {
 	ms := time.Since(s.start).Milliseconds()
 	s.result.FirstTokenMS = &ms
+	s.result.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	s.result.Err = fmt.Errorf("%w after %s", errFirstTokenTimeout, s.firstTokenTimeout)
 	return s.result
 }
@@ -403,6 +404,7 @@ func (s *streamRelay) onReadError(err error) streamAttemptResult {
 	r := &s.result
 	tooLong := errors.Is(err, bufio.ErrTooLong)
 	if !r.Committed {
+		r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 		r.Err = err
 		if tooLong {
 			r.Err = fmt.Errorf("upstream SSE line exceeded %d bytes", s.maxLineSize)
@@ -431,6 +433,7 @@ func (s *streamRelay) onReadError(err error) streamAttemptResult {
 func (s *streamRelay) onUpstreamCanceled(upCtx context.Context) streamAttemptResult {
 	r := &s.result
 	if !r.Committed {
+		r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 		r.Err = context.Cause(upCtx)
 		s.abort()
 		return *r
@@ -457,6 +460,7 @@ func (s *streamRelay) onUpstreamCanceled(upCtx context.Context) streamAttemptRes
 // 由上层记为客户端取消（不 drain 计费，也无半截响应）。
 func (s *streamRelay) onClientGoneBeforeCommit(clientCtx context.Context) streamAttemptResult {
 	r := &s.result
+	r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 	r.ClientDisconnected = true
 	s.abort()
 	r.Err = errClientDisconnected
@@ -480,6 +484,7 @@ func (s *streamRelay) onUpstreamIdle() streamAttemptResult {
 	r := &s.result
 	msg := fmt.Sprintf("upstream stream idle for %s", s.idleTimeout)
 	if !r.Committed {
+		r.Tokens = s.currentUsageTokens(s.usageBuf.Bytes())
 		r.Err = errors.New(msg)
 		return *r
 	}

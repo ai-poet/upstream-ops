@@ -944,15 +944,19 @@ func syncGatewayRemotePrices(c *gin.Context, d *Deps) {
 		c.JSON(http.StatusConflict, gin.H{"error": "远程价目同步已关闭（pricing.enabled / pricing.remoteURL / pricing.referenceURL）"})
 		return
 	}
-	if syncErr != nil && refErr != nil {
+	hasPartialSync := result.LiteLLMSynced || result.ModelsDevSynced
+	if syncErr != nil && !hasPartialSync && refErr != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "同步远程价目表失败：" + syncErr.Error() + "；查参考价失败：" + refErr.Error()})
 		return
 	}
 	resp := gin.H{"items": items, "days": days}
+	if !errors.Is(syncErr, pricing.ErrSyncDisabled) && (syncErr == nil || hasPartialSync) {
+		resp["sync"] = result
+	}
 	if syncErr != nil {
 		resp["sync_error"] = syncErr.Error()
-	} else {
-		resp["sync"] = result
+	} else if result.LiteLLMError != "" {
+		resp["sync_error"] = result.LiteLLMError
 	}
 	if refErr != nil {
 		resp["reference_error"] = refErr.Error()

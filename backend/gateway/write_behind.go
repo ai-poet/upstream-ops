@@ -251,7 +251,7 @@ func (s *Service) stopWriteBehind() {
 	}
 }
 
-// saveUsageLog 写一条用量日志：后台队列可用时异步，否则同步。
+// saveUsageLog 写一条用量日志：后台队列可用时异步，否则同步；Usage repo 为 nil 时安全跳过。
 func (rt *Runtime) saveUsageLog(item *storage.GatewayUsageLog) {
 	w := rt.writer.Load()
 	if w != nil && w.enqueueUsage(item) {
@@ -259,6 +259,9 @@ func (rt *Runtime) saveUsageLog(item *storage.GatewayUsageLog) {
 	}
 	if w != nil {
 		rt.metrics.syncFallback() // 队列满，退回同步写
+	}
+	if rt.Usage == nil {
+		return
 	}
 	if err := rt.Usage.Create(item); err != nil {
 		rt.metrics.usageWriteFailed()
@@ -268,19 +271,25 @@ func (rt *Runtime) saveUsageLog(item *storage.GatewayUsageLog) {
 	}
 }
 
-// addKeyQuotaUsed 累加密钥已用额度。
+// addKeyQuotaUsed 累加密钥已用额度；Keys repo 为 nil 时安全跳过。
 func (rt *Runtime) addKeyQuotaUsed(keyID uint, amount float64) {
 	if w := rt.writer.Load(); w != nil {
 		w.addQuota(keyID, amount)
 		return
 	}
+	if rt.Keys == nil {
+		return
+	}
 	_ = rt.Keys.AddQuotaUsed(keyID, amount)
 }
 
-// touchKey 记录密钥最后使用时间。
+// touchKey 记录密钥最后使用时间；Keys repo 为 nil 时安全跳过。
 func (rt *Runtime) touchKey(keyID uint, at time.Time) {
 	if w := rt.writer.Load(); w != nil {
 		w.touch(keyID, at)
+		return
+	}
+	if rt.Keys == nil {
 		return
 	}
 	_ = rt.Keys.TouchLastUsed(keyID, at)

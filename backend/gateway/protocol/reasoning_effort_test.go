@@ -140,3 +140,24 @@ func TestAnthropicRequestEffortToOpenAI(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayKit_AnthropicDisabledDoesNotEmitOpenAINone(t *testing.T) {
+	body := []byte(`{"model":"gpt-5","max_tokens":100,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`)
+	for _, target := range []Kind{KindOpenAIChat, KindOpenAIResponses} {
+		cv := NewConversion(KindAnthropic, target, "gpt-5", "gpt-5", false)
+		out, err := cv.Request(context.Background(), body)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		m := decodeMap(t, out)
+		if target == KindOpenAIChat {
+			if v, ok := m["reasoning_effort"]; ok {
+				t.Fatalf("chat reasoning_effort = %v, want absent", v)
+			}
+		} else {
+			if r, ok := m["reasoning"].(map[string]any); ok && r["effort"] != nil {
+				t.Fatalf("responses reasoning = %v, want effort absent", r)
+			}
+		}
+	}
+}

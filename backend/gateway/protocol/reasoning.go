@@ -49,7 +49,7 @@ func NormalizeReasoningLevel(raw string) string {
 	switch v {
 	case "none", "auto":
 		return v
-	case "extrahigh", "x-high", "x_high":
+	case "extrahigh", "extra-high", "extra_high", "extra high", "x-high", "x_high", "x high":
 		return "xhigh"
 	}
 	if _, ok := reasoningLevelBudgets[v]; ok {
@@ -191,6 +191,106 @@ func EffectiveReasoningLabel(kind Kind, intent ReasoningIntent, maxTokens int) s
 		return intent.Label()
 	default:
 		return intent.Label()
+	}
+}
+
+// EffectiveReasoningFromBody 从最终发往上游的请求 body 中读取实际生效的推理强度标签
+// （用于用量日志、计费倍率与模型测试回读）。未开启、无配置或非法 JSON 时返回空串。
+//
+//   - Anthropic：thinking.type=disabled 返回 "none"；否则优先读 output_config.effort（保留 max），
+//     再读 thinking.type=enabled / between_tools 的 budget_tokens（经 BudgetToLevel 换算，无 budget 返回 ""），
+//     thinking.type=adaptive 返回 "high"，无 thinking / 未开启返回 ""。
+//   - OpenAI Chat：读 reasoning_effort，保留 max / none / minimal 等实际值并规范化大小写与变体。
+//   - OpenAI Responses：读 reasoning.effort，保留 max / none / minimal 等实际值并规范化大小写与变体。
+//   - Gemini：读 generationConfig / generation_config 的 thinkingConfig / thinking_config
+//     （thinkingLevel / thinkingBudget 经 IntentFromLevel / IntentFromBudget 取 Label；
+//     无配置或仅 includeThoughts 返回 ""）。
+func EffectiveReasoningFromBody(kind Kind, body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	switch NormalizeKind(kind) {
+	case KindAnthropic:
+		var req struct {
+			Thinking     json.RawMessage `json:"thinking"`
+			OutputConfig json.RawMessage `json:"output_config"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			return ""
+		}
+		var thinking map[string]any
+		if len(req.Thinking) > 0 {
+			_ = json.Unmarshal(req.Thinking, &thinking)
+		}
+		if thinking != nil {
+			if typ, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "disabled") {
+				return "none"
+			}
+		}
+		if len(req.OutputConfig) > 0 {
+			var oc map[string]any
+			if json.Unmarshal(req.OutputConfig, &oc) == nil && oc != nil {
+				if e, ok := oc["effort"].(string); ok {
+					if level := NormalizeReasoningLevel(e); level != "" {
+						return level
+					}
+				}
+			}
+		}
+		if thinking == nil {
+			return ""
+		}
+		typ, _ := thinking["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(typ)) {
+		case "enabled", "between_tools":
+			if budget, ok := asInt(thinking["budget_tokens"]); ok && budget > 0 {
+				return BudgetToLevel(budget)
+			}
+			return ""
+		case "adaptive":
+			return "high"
+		default:
+			return ""
+		}
+	case KindOpenAI, KindOpenAIChat:
+		var req struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			return ""
+		}
+		return NormalizeReasoningLevel(req.ReasoningEffort)
+	case KindOpenAIResponses:
+		var req struct {
+			Reasoning *struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil || req.Reasoning == nil {
+			return ""
+		}
+		return NormalizeReasoningLevel(req.Reasoning.Effort)
+	case KindGemini:
+		var req struct {
+			GenerationConfig      map[string]any `json:"generationConfig"`
+			GenerationConfigSnake map[string]any `json:"generation_config"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			return ""
+		}
+		in := make(map[string]any, 2)
+		if req.GenerationConfig != nil {
+			in["generationConfig"] = req.GenerationConfig
+		}
+		if req.GenerationConfigSnake != nil {
+			in["generation_config"] = req.GenerationConfigSnake
+		}
+		if len(in) == 0 {
+			return ""
+		}
+		return GeminiRequestIntent(in).Label()
+	default:
+		return ""
 	}
 }
 

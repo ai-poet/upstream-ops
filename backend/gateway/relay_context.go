@@ -30,17 +30,18 @@ type relayRequest struct {
 	key   *storage.GatewayKey
 	group *storage.GatewayGroup
 
-	body                []byte // 已注入系统提示词、应用服务等级规则
-	contentType         string
-	rawModel            string                   // 客户端原始模型名（剥离后缀前，供 multipart 改写判断）
-	model               string                   // 客户端请求的模型（已剥离推理后缀）
-	reasoningIntent     protocol.ReasoningIntent // 客户端模型名后缀带来的高优先级推理意图
-	bodyReasoningIntent protocol.ReasoningIntent // 转换前从原始入站 body 解析出的显式推理意图
-	stream              bool
-	serviceTier         string
-	reasoningEffort     string
-	thinkingEnabled     bool
-	billing             pricing.BillingInput
+	body                      []byte // 已注入系统提示词、应用服务等级规则
+	contentType               string
+	rawModel                  string                   // 客户端原始模型名（剥离后缀前，供 multipart 改写判断）
+	model                     string                   // 客户端请求的模型（已剥离推理后缀）
+	reasoningIntent           protocol.ReasoningIntent // 客户端模型名后缀带来的高优先级推理意图
+	bodyReasoningIntent       protocol.ReasoningIntent // 转换前从原始入站 body 解析出的显式推理意图
+	bodyReasoningIntentParsed bool                     // 是否已解析过 bodyReasoningIntent（避免重试重复反序列化）
+	stream                    bool
+	serviceTier               string
+	reasoningEffort           string
+	thinkingEnabled           bool
+	billing                   pricing.BillingInput
 
 	// sessionKey 会话标识（哈希，空表示认不出），用于会话粘性
 	sessionKey        string

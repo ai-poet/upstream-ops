@@ -44,11 +44,9 @@ func (rt *Runtime) HandleModel(c *gin.Context) {
 		writeError(c, protocolOpenAI, newGatewayError(http.StatusInternalServerError, "api_error", err.Error()))
 		return
 	}
-	for _, m := range ids {
-		if m == id {
-			c.JSON(http.StatusOK, gin.H{"id": m, "object": "model", "created": time.Now().Unix(), "owned_by": "upstream-ops"})
-			return
-		}
+	if matched, _, ok := matchGroupModelID(ids, id); ok {
+		c.JSON(http.StatusOK, gin.H{"id": matched, "object": "model", "created": time.Now().Unix(), "owned_by": "upstream-ops"})
+		return
 	}
 	writeError(c, protocolOpenAI, newGatewayError(http.StatusNotFound, "invalid_request_error", fmt.Sprintf("model %q not found", id)))
 }
@@ -137,23 +135,10 @@ func (rt *Runtime) groupModelsPayload(c *gin.Context, group *storage.GatewayGrou
 			if err != nil {
 				continue
 			}
-			ch := target.Channel
-			if ch == nil {
-				label := ""
-				if target.Provider != nil {
-					label = target.Provider.Name
-				}
-				ch = &storage.Channel{
-					Name:         label,
-					SiteURL:      target.BaseURL,
-					ProxyEnabled: target.Provider != nil && target.Provider.ProxyEnabled,
-				}
-			}
-			// 拉模型：组+路由 UA，空则默认 UA（与模型测试一致；转发仍透传客户端）；按路由协议决定走 /v1beta/models 还是 /v1/models
-			models, err := rt.fetchUpstreamModelsForProtocol(
+			// 拉模型：复用完整 target（含 Provider 鉴权风格与自定义头）及组+路由 UA；按路由协议决定走 /v1beta/models 还是 /v1/models
+			models, err := rt.fetchUpstreamModelsForTarget(
 				c.Request.Context(),
-				ch,
-				target.APIKey,
+				target,
 				rt.resolveAdminUserAgent(group, &route),
 				routeUpstreamProtocol(&route, target.Provider),
 			)
@@ -166,24 +151,14 @@ func (rt *Runtime) groupModelsPayload(c *gin.Context, group *storage.GatewayGrou
 			}
 			routeMapping := cachedModelMapping(route.ModelMappingJSON)
 			for _, m := range models {
-				id := m
-				for src, dst := range routeMapping {
-					if dst == m && src != "*" {
-						id = src
-						break
+				for _, id := range reverseMapUpstreamModels(m, routeMapping, groupMapping) {
+					groupMapped, _ := ResolveModel(id, groupMapping)
+					// 配了转发模型的路由只列它接的模型
+					if !routeSupportsModel(&route, id, groupMapped, m) {
+						continue
 					}
+					add(id)
 				}
-				for src, dst := range groupMapping {
-					if dst == m && src != "*" {
-						id = src
-						break
-					}
-				}
-				// 配了转发模型的路由只列它接的模型
-				if !routeSupportsModel(&route, id, m) {
-					continue
-				}
-				add(id)
 			}
 		}
 		if mode == storage.GatewayModelsModeHybrid {
@@ -222,10 +197,13 @@ func (rt *Runtime) HandleCountTokens(c *gin.Context) {
 		writeError(c, protocolAnthropic, newGatewayError(http.StatusBadRequest, "invalid_request_error", "system prompt injection failed: "+err.Error()))
 		return
 	}
-	// 尝试转发到第一条可用路由的 /v1/messages/count_tokens（只看转发模型接这个模型的路由）
+	// 尝试转发到第一条可用路由的 /v1/messages/count_tokens（剥离后缀、按路由/组映射改写 model）
 	routes, _ := rt.cachedRoutes(auth.Group.ID)
-	if model := ExtractModelFromBody(body); model != "" {
-		mapped, _ := ResolveModel(model, cachedModelMapping(auth.Group.ModelMappingJSON))
+	groupMapping := cachedModelMapping(auth.Group.ModelMappingJSON)
+	rawModel := ExtractModelFromBody(body)
+	model, _ := protocol.ParseReasoningSuffix(rawModel)
+	if model != "" {
+		mapped, _ := ResolveModel(model, groupMapping)
 		routes = filterRoutesForModel(routes, model, mapped)
 	}
 	groupsByChannel := rt.loadGroupsByChannel(c.Request.Context(), routes)
@@ -236,10 +214,18 @@ func (rt *Runtime) HandleCountTokens(c *gin.Context) {
 		if rerr != nil {
 			continue
 		}
+		fwdBody := body
+		if model != "" {
+			upstreamModel, _ := ResolveModel(model, cachedModelMapping(route.ModelMappingJSON), groupMapping)
+			if upstreamModel == "" {
+				upstreamModel = model
+			}
+			fwdBody = RewriteModelInBody(body, upstreamModel)
+		}
 		applyRouteUserAgent(target, auth.Group, &route)
 		status, _, respBody, _, ferr := rt.forwardOnce(c.Request.Context(), upstreamCall{
 			target: target, path: "/v1/messages/count_tokens", method: http.MethodPost,
-			header: c.Request.Header, body: body, kind: protocol.KindAnthropic,
+			header: c.Request.Header, body: fwdBody, kind: protocol.KindAnthropic,
 		})
 		if ferr == nil && status >= 200 && status < 300 && len(respBody) > 0 {
 			c.Data(status, "application/json", respBody)

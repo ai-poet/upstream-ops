@@ -12,6 +12,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 )
 
 // Responses WebSocket：选 Responses 协议的路由、按映射改写模型、上游事件原样回给客户端、
@@ -240,5 +241,163 @@ func TestE2E_ResponsesWebSocket_ReasoningSuffix(t *testing.T) {
 	}
 	if item.RequestedModel != "gpt-x" || item.UpstreamModel != "gpt-up" || item.ReasoningEffort != "xhigh" {
 		t.Fatalf("ws usage = req:%q up:%q effort:%q", item.RequestedModel, item.UpstreamModel, item.ReasoningEffort)
+	}
+}
+
+// Responses WebSocket 上游连接失败时记录真实失败 attempt，并经 WithUsageCollector 回调送达（包括 rt.Usage==nil 场景）。
+func TestE2E_ResponsesWebSocket_DialFailureRecordedAndCollected(t *testing.T) {
+	// 返回 HTTP 502 拒绝 WS 升级，模拟上游连接/握手失败
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	t.Cleanup(upSrv.Close)
+
+	h := newE2E(t, nil, e2eRouteSpec{
+		Upstream: &mockUpstream{Server: upSrv},
+		Protocol: "openai_responses",
+		Mapping:  `{"gpt-x":"gpt-up"}`,
+	})
+	// 故意置空 Usage repo 验证 collector 路径与 DB 持久化完全解耦、不 panic
+	h.svc.Usage = nil
+
+	var (
+		mu        sync.Mutex
+		collected []storage.GatewayUsageLog
+	)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		ctx := WithUsageCollector(c.Request.Context(), func(log storage.GatewayUsageLog) {
+			mu.Lock()
+			collected = append(collected, log)
+			mu.Unlock()
+		})
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
+	RegisterPublic(router, h.svc)
+
+	gw := httptest.NewServer(router)
+	t.Cleanup(gw.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(gw.URL, "http")+"/v1/responses", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + h.key}},
+	})
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-x","input":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read failure frame: %v", err)
+	}
+	if !strings.Contains(string(msg), `"response.failed"`) || !strings.Contains(string(msg), "failed to connect upstream") {
+		t.Fatalf("got %s", msg)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(collected)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("collector did not receive failed WS attempt")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	got := collected[0]
+	mu.Unlock()
+	if got.Success || got.StatusCode != http.StatusBadGateway || got.ErrorType != "transport" ||
+		got.RequestedModel != "gpt-x" || got.UpstreamModel != "gpt-up" || got.RouteID != h.routes[0].ID {
+		t.Fatalf("collected failed WS log = %+v", got)
+	}
+}
+
+// Responses WebSocket 上游握手后立即断开导致首个 response.create 写入或读回失败时，同样经 collector 记录失败 attempt。
+func TestE2E_ResponsesWebSocket_FirstWriteOrDropFailureCollected(t *testing.T) {
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = conn.CloseNow()
+	}))
+	t.Cleanup(upSrv.Close)
+
+	h := newE2E(t, nil, e2eRouteSpec{
+		Upstream: &mockUpstream{Server: upSrv},
+		Protocol: "openai_responses",
+		Mapping:  `{"gpt-x":"gpt-up"}`,
+	})
+	h.svc.Usage = nil
+
+	var (
+		mu        sync.Mutex
+		collected []storage.GatewayUsageLog
+	)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		ctx := WithUsageCollector(c.Request.Context(), func(log storage.GatewayUsageLog) {
+			mu.Lock()
+			collected = append(collected, log)
+			mu.Unlock()
+		})
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
+	RegisterPublic(router, h.svc)
+
+	gw := httptest.NewServer(router)
+	t.Cleanup(gw.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(gw.URL, "http")+"/v1/responses", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + h.key}},
+	})
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"gpt-x","input":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read failure frame: %v", err)
+	}
+	if !strings.Contains(string(msg), `"response.failed"`) {
+		t.Fatalf("expected response.failed, got %s", msg)
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(collected)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("collector did not receive failed WS attempt")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	got := collected[0]
+	mu.Unlock()
+	if got.Success || got.StatusCode != http.StatusBadGateway || got.ErrorType != "transport" ||
+		got.RequestedModel != "gpt-x" || got.UpstreamModel != "gpt-up" {
+		t.Fatalf("collected failed WS log = %+v", got)
 	}
 }

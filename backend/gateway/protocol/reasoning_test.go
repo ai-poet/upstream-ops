@@ -246,3 +246,43 @@ func TestRequestIntentAndEffectiveReasoningLabel(t *testing.T) {
 		t.Fatalf("gemini 8192 = %q", got)
 	}
 }
+
+func TestEffectiveReasoningFromBody(t *testing.T) {
+	cases := []struct {
+		name string
+		kind Kind
+		body string
+		want string
+	}{
+		{"anthropic enabled budget 16384", KindAnthropic, `{"model":"claude-sonnet-4-5","thinking":{"type":"enabled","budget_tokens":16384}}`, "high"},
+		{"anthropic enabled budget 1024", KindAnthropic, `{"thinking":{"type":"enabled","budget_tokens":1024}}`, "low"},
+		{"anthropic disabled", KindAnthropic, `{"thinking":{"type":"disabled"}}`, "none"},
+		{"anthropic absent", KindAnthropic, `{"model":"claude-sonnet-4-5","max_tokens":1024}`, ""},
+		{"anthropic enabled no budget", KindAnthropic, `{"thinking":{"type":"enabled"}}`, ""},
+		{"anthropic adaptive", KindAnthropic, `{"thinking":{"type":"adaptive"}}`, "high"},
+		{"anthropic adaptive with output_config max", KindAnthropic, `{"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}`, "max"},
+		{"openai chat max preserved", KindOpenAIChat, `{"reasoning_effort":"max"}`, "max"},
+		{"openai chat none preserved", KindOpenAIChat, `{"reasoning_effort":"NONE"}`, "none"},
+		{"openai chat minimal preserved", KindOpenAIChat, `{"reasoning_effort":"minimal"}`, "minimal"},
+		{"openai chat variant normalized", KindOpenAIChat, `{"reasoning_effort":"extra-high"}`, "xhigh"},
+		{"openai chat absent", KindOpenAIChat, `{"model":"gpt-5"}`, ""},
+		{"openai responses max preserved", KindOpenAIResponses, `{"reasoning":{"effort":"max"}}`, "max"},
+		{"openai responses none preserved", KindOpenAIResponses, `{"reasoning":{"effort":"none"}}`, "none"},
+		{"openai responses x_high normalized", KindOpenAIResponses, `{"reasoning":{"effort":"x_high"}}`, "xhigh"},
+		{"openai responses empty reasoning", KindOpenAIResponses, `{"reasoning":{}}`, ""},
+		{"gemini level", KindGemini, `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`, "high"},
+		{"gemini budget snake_case", KindGemini, `{"generation_config":{"thinking_config":{"thinking_budget":8192}}}`, "medium"},
+		{"gemini budget zero -> none", KindGemini, `{"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}`, "none"},
+		{"gemini budget -1 -> auto", KindGemini, `{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}`, "auto"},
+		{"gemini includeThoughts only -> empty", KindGemini, `{"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}`, ""},
+		{"gemini absent", KindGemini, `{"contents":[]}`, ""},
+		{"invalid json", KindOpenAIChat, `{not json`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EffectiveReasoningFromBody(tc.kind, []byte(tc.body)); got != tc.want {
+				t.Fatalf("EffectiveReasoningFromBody(%s, %s) = %q, want %q", tc.kind, tc.body, got, tc.want)
+			}
+		})
+	}
+}

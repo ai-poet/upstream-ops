@@ -116,6 +116,7 @@ func (rt *Runtime) readRelayBody(req *relayRequest) *gatewayError {
 	req.body = body
 	// 在协议转换前从原始入站 body 解析显式推理意图，避免转换器改写后丢失。
 	req.bodyReasoningIntent = protocol.RequestIntent(kind, body)
+	req.bodyReasoningIntentParsed = true
 	req.stream = facts.stream
 	if req.in.Stream != nil {
 		req.stream = *req.in.Stream

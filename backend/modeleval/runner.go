@@ -228,9 +228,10 @@ func (r *Runner) Start(opts StartOptions) (*storage.ModelEvalRun, error) {
 	if est.ExceedsMaxCost {
 		return nil, &BudgetError{Scope: "run", Estimate: est.TotalCost, Limit: prep.Spec.MaxCostUSD}
 	}
+	var fpSnap *dubiasSnapshot
 	if hasFingerprintCase(prep.Cases) {
 		checkCtx, checkCancel := context.WithTimeout(r.baseCtx, 2*time.Minute)
-		err := preflightCheck(checkCtx)
+		fpSnap, err = preflightFingerprintSnapshot(checkCtx)
 		checkCancel()
 		if err != nil {
 			return nil, err
@@ -311,7 +312,7 @@ func (r *Runner) Start(opts StartOptions) (*storage.ModelEvalRun, error) {
 			dailyRemain = 0
 		}
 	}
-	ctx, cancel := context.WithCancel(r.baseCtx)
+	ctx, cancel := context.WithCancel(withDubiasSnapshot(r.baseCtx, fpSnap))
 	r.mu.Lock()
 	r.active[run.ID] = cancel
 	r.mu.Unlock()

@@ -552,3 +552,155 @@ func TestSyncModelsDevCacheWriteFailureKeepsOldMemoryAndETag(t *testing.T) {
 		t.Fatalf("disk cache not rolled back: %s err=%v", diskCache, err)
 	}
 }
+
+func TestHasTokenPrice_ContextTiersAndReasoningAndLookupE2E(t *testing.T) {
+	if (ModelPricing{}).HasTokenPrice() {
+		t.Fatal("empty pricing must not have token price")
+	}
+	if (ModelPricing{OutputPricePerImage: 0.04}).HasTokenPrice() {
+		t.Fatal("image-only pricing must not have token price")
+	}
+	if !(ModelPricing{ReasoningPricePerToken: 1e-6}).HasTokenPrice() {
+		t.Fatal("reasoning-only pricing must have token price")
+	}
+	for _, tier := range []ContextPriceTier{
+		{AboveInputTokens: 100000, InputPricePerToken: 2e-6},
+		{AboveInputTokens: 100000, OutputPricePerToken: 8e-6},
+		{AboveInputTokens: 100000, CacheReadPricePerToken: 0.5e-6},
+		{AboveInputTokens: 100000, CacheCreationPricePerToken: 2.5e-6},
+		{AboveInputTokens: 100000, ReasoningPricePerToken: 10e-6},
+	} {
+		if !(ModelPricing{ContextTiers: []ContextPriceTier{tier}}).HasTokenPrice() {
+			t.Fatalf("tier %+v must satisfy HasTokenPrice", tier)
+		}
+	}
+
+	// Catalog.Lookup -> CalculateCostWithBillingInput 端到端：基础价为 0、仅 ContextTiers 有正价的模型
+	cat := NewCatalog(nil)
+	if _, err := cat.loadModelsDev([]byte(`{
+		"openai": {
+			"models": {
+				"tier-zero-base": {
+					"cost": {
+						"input": 0,
+						"output": 0,
+						"tiers": [
+							{"tier": {"type": "context", "size": 100000}, "input": 2.0, "output": 8.0, "cache_read": 0.5, "cache_write": 2.5, "reasoning": 12.0}
+						]
+					}
+				},
+				"tier-only-no-base": {
+					"cost": {
+						"tiers": [
+							{"tier": {"type": "context", "size": 50000}, "input": 1.0, "output": 4.0}
+						]
+					}
+				}
+			}
+		}
+	}`)); err != nil {
+		t.Fatalf("loadModelsDev: %v", err)
+	}
+	// 同时在 LiteLLM 注入仅按图计费模型，确认不被误伤
+	if err := cat.loadDefaults([]byte(`{
+		"img-only-model": {"mode": "image_generation", "output_cost_per_image": 0.08},
+		"img-token-mode-only-per-image": {"mode": "chat", "output_cost_per_image": 0.05}
+	}`)); err != nil {
+		t.Fatalf("loadDefaults: %v", err)
+	}
+
+	p, ok := cat.Lookup("tier-zero-base")
+	if !ok {
+		t.Fatal("tier-zero-base must be found by Lookup")
+	}
+	// 未达阈值：基础价 0，费用为 0
+	under := CalculateCostWithBillingInput(p, UsageTokens{InputTokens: 50_000, OutputTokens: 1_000}, 1, 1, "", BillingInput{})
+	if under.TotalCost != 0 || under.ActualCost != 0 {
+		t.Fatalf("under threshold cost = %+v, want 0", under)
+	}
+	// 超过 100K 阈值：按档价计费（120K input + 1K output 含 400 reasoning + 10K cache_read + 5K cache_write）
+	over := CalculateCostWithBillingInput(p, UsageTokens{
+		InputTokens:         120_000,
+		OutputTokens:        1_000,
+		ReasoningTokens:     400,
+		CacheReadTokens:     10_000,
+		CacheCreationTokens: 5_000,
+	}, 1, 1.5, "", BillingInput{})
+	wantTotal := 120_000*2e-6 + 600*8e-6 + 400*12e-6 + 10_000*0.5e-6 + 5_000*2.5e-6
+	if !approx(over.TotalCost, wantTotal) || !approx(over.ActualCost, wantTotal*1.5) {
+		t.Fatalf("over threshold cost = %+v, want total=%v actual=%v", over, wantTotal, wantTotal*1.5)
+	}
+
+	p2, ok := cat.Lookup("tier-only-no-base")
+	if !ok {
+		t.Fatal("tier-only-no-base must be found by Lookup")
+	}
+	over2 := CalculateCostWithBillingInput(p2, UsageTokens{InputTokens: 60_000, OutputTokens: 1_000}, 1, 1, "", BillingInput{})
+	if !approx(over2.TotalCost, 60_000*1e-6+1_000*4e-6) {
+		t.Fatalf("tier-only-no-base cost = %+v", over2)
+	}
+
+	// 非 token / 仅按图模型不受影响
+	if img, ok := cat.Lookup("img-only-model"); !ok || img.BillingMode != BillingModeImage || img.OutputPricePerImage != 0.08 {
+		t.Fatalf("img-only-model = %+v ok=%v", img, ok)
+	}
+	if img2, ok := cat.Lookup("img-token-mode-only-per-image"); !ok || img2.OutputPricePerImage != 0.05 {
+		t.Fatalf("img-token-mode-only-per-image = %+v ok=%v", img2, ok)
+	}
+}
+
+func TestSyncNowPartialFailurePreservesModelsDevAndCacheHashValidation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prices.json":
+			http.Error(w, "litellm down", http.StatusBadGateway)
+		case "/modelsdev.json":
+			w.Header().Set("ETag", `"md-ok-1"`)
+			_, _ = w.Write([]byte(`{"openai":{"models":{"md-partial-ok":{"cost":{"input":2,"output":4}}}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cat := NewCatalog(nil)
+	cat.cfg = config.PricingConfig{
+		Enabled:      true,
+		RemoteURL:    srv.URL + "/prices.json",
+		ModelsDevURL: srv.URL + "/modelsdev.json",
+		DataDir:      dir,
+	}
+	cat.client = srv.Client()
+
+	res, err := cat.SyncNow()
+	if err != nil {
+		t.Fatalf("partial success SyncNow should not discard models.dev result: err=%v res=%+v", err, res)
+	}
+	if res.LiteLLMSynced || res.LiteLLMError == "" {
+		t.Fatalf("expected LiteLLM failure recorded independently: %+v", res)
+	}
+	if !res.ModelsDevSynced || !res.ModelsDevChanged || !res.Changed || res.ModelsDevModels != 1 {
+		t.Fatalf("expected models.dev success preserved: %+v", res)
+	}
+	if p, ok := cat.Lookup("md-partial-ok"); !ok || p.InputPricePerToken != 2e-6 {
+		t.Fatalf("md-partial-ok after partial sync = %+v ok=%v", p, ok)
+	}
+
+	// 验证落盘元数据带 sha256，篡改缓存文件后 loadModelsDevCached 拒绝加载并清空 ETag
+	cachePath := filepath.Join(dir, modelsDevCacheFile)
+	if err := os.WriteFile(cachePath, []byte(`{"openai":{"models":{"tampered":{"cost":{"input":9,"output":9}}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat2 := NewCatalog(nil)
+	cat2.cfg = cat.cfg
+	if err := cat2.loadModelsDevCached(); err == nil || !strings.Contains(err.Error(), "hash mismatch") {
+		t.Fatalf("tampered cache err = %v, want hash mismatch", err)
+	}
+	if _, ok := cat2.Lookup("tampered"); ok {
+		t.Fatal("tampered cache must not be loaded into memory")
+	}
+	if cat2.modelsDevETag != "" {
+		t.Fatalf("etag must be cleared on hash mismatch, got %q", cat2.modelsDevETag)
+	}
+}

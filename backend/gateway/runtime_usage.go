@@ -33,7 +33,11 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 		upKind = protocol.Kind(u.meta.UpstreamProtocol)
 	}
 	tokens := usageBucketsForUpstream(u.tokens, upKind)
-	price, priced := rt.Pricing.Lookup(priceModel)
+	var price pricing.ModelPricing
+	var priced bool
+	if rt.Pricing != nil {
+		price, priced = rt.Pricing.Lookup(priceModel)
+	}
 	unpriced := !priced && priceModel != ""
 	if unpriced && u.success {
 		rt.warnUnpricedModel(priceModel, u)
@@ -64,27 +68,44 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	if billingMode == "" {
 		billingMode = string(pricing.BillingModeToken)
 	}
-	sourceGroupName := strings.TrimSpace(u.route.SourceGroupName)
-	if sourceGroupName == "" || isSourceGroupIDPlaceholder(sourceGroupName) {
-		// 运行时再解析一次：旧路由可能只有 id、name 为空
-		if u.route.SourceGroupID != nil && *u.route.SourceGroupID > 0 && u.route.SourceChannelID > 0 {
-			if gs := rt.loadGroupsByChannel(context.Background(), []storage.GatewayRoute{*u.route}); len(gs) > 0 {
-				tmp := *u.route
-				enrichRouteSourceGroupName(&tmp, gs[u.route.SourceChannelID])
-				if n := strings.TrimSpace(tmp.SourceGroupName); n != "" && !isSourceGroupIDPlaceholder(n) {
-					sourceGroupName = n
+	var groupID, keyID, routeID uint
+	if u.group != nil {
+		groupID = u.group.ID
+	}
+	if u.key != nil {
+		keyID = u.key.ID
+	}
+	var sourceGroupName, sourceKeyName string
+	var sourceKeyID int64
+	var sourceGroupID *int64
+	if u.route != nil {
+		routeID = u.route.ID
+		sourceKeyName = strings.TrimSpace(u.route.SourceAPIKeyName)
+		sourceKeyID = u.route.SourceAPIKeyID
+		if u.route.SourceGroupID != nil {
+			gid := *u.route.SourceGroupID
+			sourceGroupID = &gid
+		}
+		sourceGroupName = strings.TrimSpace(u.route.SourceGroupName)
+		if sourceGroupName == "" || isSourceGroupIDPlaceholder(sourceGroupName) {
+			// 运行时再解析一次：旧路由可能只有 id、name 为空
+			if u.route.SourceGroupID != nil && *u.route.SourceGroupID > 0 && u.route.SourceChannelID > 0 {
+				if gs := rt.loadGroupsByChannel(context.Background(), []storage.GatewayRoute{*u.route}); len(gs) > 0 {
+					tmp := *u.route
+					enrichRouteSourceGroupName(&tmp, gs[u.route.SourceChannelID])
+					if n := strings.TrimSpace(tmp.SourceGroupName); n != "" && !isSourceGroupIDPlaceholder(n) {
+						sourceGroupName = n
+					}
 				}
 			}
 		}
-	}
-	if sourceGroupName == "" && u.route.SourceGroupID != nil {
-		sourceGroupName = fmt.Sprintf("id:%d", *u.route.SourceGroupID)
+		if sourceGroupName == "" && u.route.SourceGroupID != nil {
+			sourceGroupName = fmt.Sprintf("id:%d", *u.route.SourceGroupID)
+		}
 	}
 	var channelID uint
 	var providerID uint
 	providerName := ""
-	sourceKeyName := strings.TrimSpace(u.route.SourceAPIKeyName)
-	sourceKeyID := u.route.SourceAPIKeyID
 	if u.target != nil {
 		if u.target.Channel != nil {
 			channelID = u.target.Channel.ID
@@ -108,22 +129,39 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	if attemptKind == "" {
 		attemptKind = attemptKindPrimary
 	}
+	var cooldownUntil *time.Time
+	if u.meta.CooldownUntil != nil {
+		t := *u.meta.CooldownUntil
+		cooldownUntil = &t
+	}
+	var firstTokenMS *int64
+	if u.firstTokenMS != nil {
+		ms := *u.firstTokenMS
+		firstTokenMS = &ms
+	}
+	var ipAddress, userAgent string
+	if c != nil {
+		ipAddress = c.ClientIP()
+		if c.Request != nil {
+			userAgent = c.Request.UserAgent()
+		}
+	}
 	item := &storage.GatewayUsageLog{
-		GatewayGroupID:    u.group.ID,
-		GatewayKeyID:      u.key.ID,
-		RouteID:           u.route.ID,
+		GatewayGroupID:    groupID,
+		GatewayKeyID:      keyID,
+		RouteID:           routeID,
 		ChannelID:         channelID,
 		GatewayProviderID: providerID,
 		ProviderName:      providerName,
 		// 路由快照：保存路由换 id 后历史记录仍可展示
 		SourceAPIKeyID:                sourceKeyID,
 		SourceAPIKeyName:              sourceKeyName,
-		SourceGroupID:                 u.route.SourceGroupID,
+		SourceGroupID:                 sourceGroupID,
 		SourceGroupName:               sourceGroupName,
 		RequestID:                     u.requestID,
 		Attempt:                       attempt,
 		AttemptKind:                   attemptKind,
-		CooldownUntil:                 u.meta.CooldownUntil,
+		CooldownUntil:                 cooldownUntil,
 		FailoverReason:                u.meta.FailoverReason,
 		NextAction:                    u.meta.NextAction,
 		RequestedModel:                u.requestedModel,
@@ -181,29 +219,40 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 		UpstreamErrorBody:     u.errInfo.UpstreamBody,
 		UpstreamErrorHeaders:  u.errInfo.UpstreamHeaders,
 		DurationMS:            u.durationMS,
-		FirstTokenMS:          u.firstTokenMS,
-		IPAddress:             c.ClientIP(),
-		UserAgent:             c.Request.UserAgent(),
+		FirstTokenMS:          firstTokenMS,
+		IPAddress:             ipAddress,
+		UserAgent:             userAgent,
 		CreatedAt:             time.Now(),
 	}
 	if c != nil && c.Request != nil {
 		if collect := usageCollectorFromContext(c.Request.Context()); collect != nil {
-			snapshot := *item
-			if snapshot.CooldownUntil != nil {
-				t := *snapshot.CooldownUntil
-				snapshot.CooldownUntil = &t
-			}
-			if snapshot.FirstTokenMS != nil {
-				ms := *snapshot.FirstTokenMS
-				snapshot.FirstTokenMS = &ms
-			}
-			collect(snapshot)
+			collect(cloneUsageLogSnapshot(item))
 		}
 	}
-	rt.saveUsageLog(item)
-	if u.success && cost.ActualCost > 0 {
+	if rt.Usage != nil {
+		rt.saveUsageLog(item)
+	}
+	if u.success && cost.ActualCost > 0 && u.key != nil && rt.Keys != nil {
 		rt.addKeyQuotaUsed(u.key.ID, cost.ActualCost)
 	}
+}
+
+// cloneUsageLogSnapshot 深拷贝 GatewayUsageLog 及其全部指针字段，避免回调快照与内部落库对象共享可变指针。
+func cloneUsageLogSnapshot(item *storage.GatewayUsageLog) storage.GatewayUsageLog {
+	snapshot := *item
+	if snapshot.SourceGroupID != nil {
+		gid := *snapshot.SourceGroupID
+		snapshot.SourceGroupID = &gid
+	}
+	if snapshot.CooldownUntil != nil {
+		t := *snapshot.CooldownUntil
+		snapshot.CooldownUntil = &t
+	}
+	if snapshot.FirstTokenMS != nil {
+		ms := *snapshot.FirstTokenMS
+		snapshot.FirstTokenMS = &ms
+	}
+	return snapshot
 }
 
 // usageBucketsForUpstream 把上游 usage 拆成互斥桶再计费 / 落库。

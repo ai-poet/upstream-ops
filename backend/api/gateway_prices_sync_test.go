@@ -110,6 +110,75 @@ func TestSyncGatewayRemotePrices(t *testing.T) {
 	}
 }
 
+func TestSyncGatewayRemotePrices_LiteLLMFailsButModelsDevSucceeds(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	usage := storage.NewGatewayUsageLogs(db)
+	prices := storage.NewModelPriceOverrides(db)
+	if err := usage.Create(&storage.GatewayUsageLog{
+		GatewayKeyID: 1, RouteID: 1, RequestedModel: "md-only-model", UpstreamModel: "md-only-model",
+		Unpriced: true, Success: true, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prices.json":
+			http.Error(w, "litellm error", http.StatusBadGateway)
+		case "/modelsdev.json":
+			w.Header().Set("ETag", `"md-only-v1"`)
+			_, _ = w.Write([]byte(`{"openai":{"models":{"md-only-model":{"cost":{"input":1.5,"output":3.0}}}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remote.Close()
+
+	svc := gateway.NewService(nil, nil, nil, usage, prices, nil, nil, nil, nil)
+	svc.StartPricing(config.PricingConfig{
+		Enabled:                  true,
+		RemoteURL:                remote.URL + "/prices.json",
+		ModelsDevURL:             remote.URL + "/modelsdev.json",
+		DataDir:                  t.TempDir(),
+		HashCheckIntervalMinutes: 60,
+		UpdateIntervalHours:      24,
+	})
+	defer svc.Stop()
+
+	r := gin.New()
+	registerGatewayAdmin(r.Group("/api"), &Deps{Gateway: svc, GatewayUsage: usage, ModelPrices: prices})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/gateway/prices/sync", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200 preserving models.dev result", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Sync *struct {
+			LiteLLMSynced   bool   `json:"litellm_synced"`
+			LiteLLMError    string `json:"litellm_error"`
+			ModelsDevSynced bool   `json:"models_dev_synced"`
+			ModelsDevModels int    `json:"models_dev_models"`
+		} `json:"sync"`
+		SyncError string `json:"sync_error"`
+		Items     []struct {
+			Model     string `json:"model"`
+			PricedNow bool   `json:"priced_now"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Sync == nil || !resp.Sync.ModelsDevSynced || resp.Sync.ModelsDevModels != 1 {
+		t.Fatalf("models.dev result lost: %s", rec.Body.String())
+	}
+	if resp.Sync.LiteLLMSynced || resp.Sync.LiteLLMError == "" || resp.SyncError == "" {
+		t.Fatalf("expected litellm error reported: %s", rec.Body.String())
+	}
+	if len(resp.Items) != 1 || resp.Items[0].Model != "md-only-model" || !resp.Items[0].PricedNow {
+		t.Fatalf("expected md-only-model priced via models.dev: %s", rec.Body.String())
+	}
+}
+
 func TestUpsertGatewayPriceValidatesExtendedFields(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openTestDB(t)

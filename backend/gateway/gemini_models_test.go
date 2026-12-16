@@ -481,3 +481,250 @@ func TestHandleGeminiModels_PaginationAndSingleLookup(t *testing.T) {
 		t.Fatalf("missing model status=%d, want 404 body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestFetchGeminiUpstreamModels_AuthStyleHeadersRedirectAndPaginationErrors(t *testing.T) {
+	t.Run("bearer auth style and extra headers honored on gemini discovery", func(t *testing.T) {
+		var gotAuth, gotGoogKey, gotCustom string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotGoogKey = r.Header.Get("x-goog-api-key")
+			gotCustom = r.Header.Get("X-Provider-Tag")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}]}`))
+		}))
+		defer srv.Close()
+
+		svc := NewService(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		prov := &storage.GatewayProvider{
+			Name:             "gem-bearer",
+			BaseURL:          srv.URL,
+			UpstreamProtocol: storage.GatewayUpstreamProtocolGemini,
+			AuthStyle:        storage.GatewayProviderAuthBearer,
+			ExtraHeadersJSON: `{"X-Provider-Tag":"direct-v1"}`,
+			Enabled:          true,
+		}
+		models, err := svc.fetchUpstreamModelsForTarget(context.Background(), &upstreamTarget{
+			BaseURL:  srv.URL,
+			APIKey:   "gem-bearer-secret",
+			Provider: prov,
+		}, "Custom-UA/2.0", storage.GatewayUpstreamProtocolGemini)
+		if err != nil {
+			t.Fatalf("fetchUpstreamModelsForTarget: %v", err)
+		}
+		if !reflect.DeepEqual(models, []string{"gemini-2.5-pro"}) {
+			t.Fatalf("models = %v", models)
+		}
+		if gotAuth != "Bearer gem-bearer-secret" {
+			t.Fatalf("Authorization = %q, want Bearer", gotAuth)
+		}
+		if gotGoogKey != "" {
+			t.Fatalf("x-goog-api-key = %q, want empty for bearer auth", gotGoogKey)
+		}
+		if gotCustom != "direct-v1" {
+			t.Fatalf("X-Provider-Tag = %q, want direct-v1", gotCustom)
+		}
+	})
+
+	t.Run("cross-host 302 strips sensitive credentials and leaves shared client untouched", func(t *testing.T) {
+		var leakedAuth, leakedGoog, leakedAPIKey string
+		evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leakedAuth = r.Header.Get("Authorization")
+			leakedGoog = r.Header.Get("x-goog-api-key")
+			leakedAPIKey = r.Header.Get("x-api-key")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "v1beta") {
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-4o"}]}`))
+			}
+		}))
+		defer evil.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evil.URL+r.URL.RequestURI(), http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		svc := NewService(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		ch := &storage.Channel{SiteURL: redirector.URL}
+		sharedBefore := svc.httpClientForChannel(ch)
+
+		// Gemini discovery (x-goog-api-key)
+		if _, err := svc.fetchGeminiUpstreamModels(context.Background(), ch, "gem-secret-key", ""); err != nil {
+			t.Fatalf("gemini redirect fetch: %v", err)
+		}
+		if leakedAuth != "" || leakedGoog != "" || leakedAPIKey != "" {
+			t.Fatalf("gemini redirect leaked headers: auth=%q goog=%q x-api-key=%q", leakedAuth, leakedGoog, leakedAPIKey)
+		}
+
+		// OpenAI discovery (Authorization: Bearer)
+		if _, err := svc.fetchUpstreamModels(context.Background(), ch, "oai-secret-key", ""); err != nil {
+			t.Fatalf("openai redirect fetch: %v", err)
+		}
+		if leakedAuth != "" || leakedGoog != "" || leakedAPIKey != "" {
+			t.Fatalf("openai redirect leaked headers: auth=%q goog=%q x-api-key=%q", leakedAuth, leakedGoog, leakedAPIKey)
+		}
+
+		sharedAfter := svc.httpClientForChannel(ch)
+		if sharedAfter != sharedBefore || sharedAfter.CheckRedirect != nil {
+			t.Fatalf("shared client CheckRedirect was mutated")
+		}
+	})
+
+	t.Run("pagination repeated token, cycle, and max pages return incomplete error", func(t *testing.T) {
+		svc := NewService(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		// 1. 重复 pageToken（A -> A）
+		repSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-pro"}],"nextPageToken":"same-tok"}`))
+		}))
+		defer repSrv.Close()
+		if _, err := svc.fetchGeminiUpstreamModels(context.Background(), &storage.Channel{SiteURL: repSrv.URL}, "k", ""); err == nil || !strings.Contains(err.Error(), "repeated pageToken") {
+			t.Fatalf("repeated token err = %v, want repeated pageToken error", err)
+		}
+
+		// 2. 循环 pageToken（A -> B -> A）
+		cycSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-pro"}],"nextPageToken":"tok-a"}`))
+			case "tok-a":
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash"}],"nextPageToken":"tok-b"}`))
+			default:
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash-lite"}],"nextPageToken":"tok-a"}`))
+			}
+		}))
+		defer cycSrv.Close()
+		if _, err := svc.fetchGeminiUpstreamModels(context.Background(), &storage.Channel{SiteURL: cycSrv.URL}, "k", ""); err == nil || !strings.Contains(err.Error(), "cyclic pageToken") {
+			t.Fatalf("cyclic token err = %v, want cyclic pageToken error", err)
+		}
+
+		// 3. 超过 20 页上限仍带 nextPageToken
+		var pageCount atomic.Int32
+		capSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := pageCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-pro"}],"nextPageToken":"tok-` + string(rune('a'+n%26)) + `-` + strings.Repeat("x", int(n)) + `"}`))
+		}))
+		defer capSrv.Close()
+		if _, err := svc.fetchGeminiUpstreamModels(context.Background(), &storage.Channel{SiteURL: capSrv.URL}, "k", ""); err == nil || !strings.Contains(err.Error(), "exceeded max") {
+			t.Fatalf("max pages err = %v, want exceeded max pages error", err)
+		}
+		if pageCount.Load() != geminiUpstreamModelsMaxPages {
+			t.Fatalf("pageCount = %d, want %d", pageCount.Load(), geminiUpstreamModelsMaxPages)
+		}
+	})
+}
+
+func TestReverseModelMappingDiscoveryWithSuffixTargets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	gemUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[
+			{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+			{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}
+		]}`))
+	}))
+	defer gemUp.Close()
+
+	db := openGatewayTestDB(t)
+	groupsRepo := storage.NewGatewayGroups(db)
+	keysRepo := storage.NewGatewayKeys(db)
+	routesRepo := storage.NewGatewayRoutes(db)
+	providersRepo := storage.NewGatewayProviders(db)
+	cipher, err := crypto.NewCipher("test-secret-reverse-mapping")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := &storage.GatewayGroup{
+		Name:              "reverse-map",
+		Status:            storage.GatewayGroupStatusActive,
+		ModelsMode:        storage.GatewayModelsModeAuto,
+		ModelMappingJSON:  `{"alias-pro":"gemini-2.5-pro(high)","mid-flash":"gemini-2.5-flash(16384)"}`,
+		RateSortDirection: "asc",
+	}
+	if err := groupsRepo.Create(g); err != nil {
+		t.Fatal(err)
+	}
+	gemCipher, _ := cipher.Encrypt("sk-gem")
+	prov := &storage.GatewayProvider{
+		Name:             "gem-direct",
+		BaseURL:          gemUp.URL,
+		APIKeyCipher:     gemCipher,
+		APIKeyHint:       "sk-g…",
+		UpstreamProtocol: storage.GatewayUpstreamProtocolGemini,
+		Enabled:          true,
+	}
+	if err := providersRepo.Create(prov); err != nil {
+		t.Fatal(err)
+	}
+	if err := routesRepo.SaveForGroup(g.ID, []storage.GatewayRoute{{
+		GatewayGroupID:    g.ID,
+		Position:          0,
+		SourceKind:        storage.GatewayRouteSourceProvider,
+		GatewayProviderID: prov.ID,
+		UpstreamProtocol:  storage.GatewayUpstreamProtocolAuto,
+		ModelMappingJSON:  `{"outer-flash":"mid-flash(low)"}`,
+		Weight:            1,
+		Enabled:           true,
+		RateConvertMode:   "custom",
+		RateConvertValue:  1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	clientKey := "sk-reverse-map-client"
+	keyCipher, _ := cipher.Encrypt(clientKey)
+	if err := keysRepo.Create(&storage.GatewayKey{
+		GroupID: g.ID, Name: "client", KeyHash: HashAPIKey(clientKey), KeyPrefix: KeyPrefix(clientKey),
+		KeyCipher: keyCipher, Status: storage.GatewayKeyStatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(groupsRepo, keysRepo, routesRepo, nil, nil, nil, nil, cipher, nil)
+	svc.SetProviders(providersRepo)
+	r := gin.New()
+	RegisterPublic(r, svc)
+
+	// OpenAI /v1/models 列出带后缀映射目标对应的别名（含多层映射）
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+clientKey)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var oaiResp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &oaiResp); err != nil {
+		t.Fatal(err)
+	}
+	oaiIDs := map[string]bool{}
+	for _, m := range oaiResp.Data {
+		oaiIDs[m.ID] = true
+	}
+	if !oaiIDs["alias-pro"] || !oaiIDs["outer-flash"] {
+		t.Fatalf("expected alias-pro and outer-flash in /v1/models, got %+v", oaiResp.Data)
+	}
+
+	// Gemini /v1beta/models 与单模型查询（含后缀）一致命中
+	recGem := httptest.NewRecorder()
+	reqGem := httptest.NewRequest(http.MethodGet, "/v1beta/models/alias-pro(low)", nil)
+	reqGem.Header.Set("x-goog-api-key", clientKey)
+	r.ServeHTTP(recGem, reqGem)
+	if recGem.Code != http.StatusOK || !strings.Contains(recGem.Body.String(), `"baseModelId":"alias-pro"`) {
+		t.Fatalf("GET /v1beta/models/alias-pro(low) status=%d body=%s", recGem.Code, recGem.Body.String())
+	}
+}

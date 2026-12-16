@@ -596,3 +596,32 @@ func TestDubiasLoader_ConcurrentHotReloadAndStatus(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFingerprintPreflightSnapshotSurvivesLoaderHotSwap(t *testing.T) {
+	l1, sum1 := fixtureLoader(t)
+	SetDubiasLoader(l1)
+	defer SetDubiasLoader(nil)
+
+	snap, err := preflightFingerprintSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("preflightFingerprintSnapshot: %v", err)
+	}
+	// 运行期间全局 loader 被清空或热替换为一个未准备好的 loader
+	SetDubiasLoader(nil)
+
+	judgeCtx := withDubiasSnapshot(context.Background(), snap)
+	v, err := (fingerprintJudge{}).Judge(judgeCtx, nil, fixtureOutputs(t, 11))
+	if err != nil {
+		t.Fatalf("Judge with preflight snapshot failed after SetDubiasLoader(nil): %v", err)
+	}
+	if v.Status != storage.ModelEvalResultInfo || v.Detail["detector_sha256"] != sum1 {
+		t.Fatalf("unexpected verdict: status=%s sha=%v want=%s", v.Status, v.Detail["detector_sha256"], sum1)
+	}
+
+	// 热替换成不可用目录的 loader 后，仍使用预检快照评分
+	SetDubiasLoader(NewDubiasLoader(DubiasDataConfig{Dir: t.TempDir()}))
+	v2, err := (fingerprintJudge{}).Judge(judgeCtx, nil, fixtureOutputs(t, 12))
+	if err != nil || v2.Detail["detector_sha256"] != sum1 {
+		t.Fatalf("Judge after hot-swap to broken loader: err=%v detail=%v", err, v2.Detail)
+	}
+}

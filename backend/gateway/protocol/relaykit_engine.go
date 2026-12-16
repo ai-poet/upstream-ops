@@ -112,6 +112,11 @@ func (cv *Conversion) Request(ctx context.Context, body []byte) ([]byte, error) 
 		return nil, err
 	}
 	cv.explicitReasoning = HasExplicitReasoning(cv.Inbound, body)
+	// Anthropic 原生 thinking.disabled（ModeNone）转 OpenAI 家族时不下发 reasoning_effort:none，
+	// 与 legacy anthropicIntentToOpenAIEffort 保持一致以兼容旧模型。
+	if cv.Inbound == KindAnthropic && IsOpenAIFamily(cv.Upstream) && RequestIntent(cv.Inbound, body).Mode == ReasoningNone {
+		cv.explicitReasoning = false
+	}
 	cv.prepareRequest(req)
 	// Gemini 请求没有 model 字段（模型在 URL 上）：relaykit 经 Chat 中转时中间那份 Chat 请求也没有 model，
 	// 下一跳（如 Chat → Responses）会拒绝。这里自己拆成两跳，中间补上上游模型。

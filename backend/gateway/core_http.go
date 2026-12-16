@@ -4,6 +4,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -135,6 +136,66 @@ func websocketHTTPClient(base *http.Client) *http.Client {
 	return &c
 }
 
+// discoveryHTTPClient 模型发现专用的 client 副本（复用共享 Transport 与 Timeout，绝不修改共享 client）：
+// 跟随重定向时若跨 host 或从 https 降级到 http，剥离 Authorization / x-goog-api-key / x-api-key / api-key / Cookie 等敏感头，
+// 防止 302 跨域重定向泄露上游密钥。
+func discoveryHTTPClient(base *http.Client) *http.Client {
+	c := *base
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			origin := via[0]
+			prev := via[len(via)-1]
+			crossOrigin := !sameOriginHost(origin.URL, req.URL) || !sameOriginHost(prev.URL, req.URL)
+			downgrade := (strings.EqualFold(origin.URL.Scheme, "https") || strings.EqualFold(prev.URL.Scheme, "https")) &&
+				!strings.EqualFold(req.URL.Scheme, "https")
+			if crossOrigin || downgrade {
+				stripSensitiveRedirectHeaders(req.Header)
+			}
+		}
+		return nil
+	}
+	return &c
+}
+
+func canonicalOriginHostPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http", "ws":
+			port = "80"
+		case "https", "wss":
+			port = "443"
+		}
+	}
+	return host + ":" + port
+}
+
+func sameOriginHost(a, b *url.URL) bool {
+	ca, cb := canonicalOriginHostPort(a), canonicalOriginHostPort(b)
+	return ca != "" && ca == cb
+}
+
+func stripSensitiveRedirectHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if isSensitiveHeader(http.CanonicalHeaderKey(k)) {
+			delete(h, k)
+		}
+	}
+}
+
 // resetUpstreamClients 代理或转发超时变了：丢掉缓存的客户端并关掉它们的空闲连接。
 func (svc *core) resetUpstreamClients() {
 	svc.upstreamClientsMu.Lock()
@@ -173,28 +234,79 @@ func routeUpstreamProtocol(route *storage.GatewayRoute, provider *storage.Gatewa
 	return proto
 }
 
-// fetchUpstreamModelsForProtocol 按路由上游协议拉取模型列表：
-// 上游协议显式为 gemini（含直连 provider 默认协议）时走原生 GET /v1beta/models，其它走 OpenAI GET /v1/models。
+// fetchUpstreamModelsForProtocol 按路由上游协议拉取模型列表（监控渠道快捷入口）：
+// 上游协议显式为 gemini 时走原生 GET /v1beta/models，其它走 OpenAI GET /v1/models。
 func (svc *core) fetchUpstreamModelsForProtocol(ctx context.Context, ch *storage.Channel, apiKey, userAgent, upstreamProtocol string) ([]string, error) {
-	if normalizeUpstreamProtocol(upstreamProtocol) == storage.GatewayUpstreamProtocolGemini {
-		return svc.fetchGeminiUpstreamModels(ctx, ch, apiKey, userAgent)
+	baseURL := ""
+	if ch != nil {
+		baseURL = strings.TrimRight(ch.SiteURL, "/")
 	}
-	return svc.fetchUpstreamModels(ctx, ch, apiKey, userAgent)
+	return svc.fetchUpstreamModelsForTarget(ctx, &upstreamTarget{
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Channel: ch,
+	}, userAgent, upstreamProtocol)
 }
 
-// fetchGeminiUpstreamModels 拉取 Gemini 原生上游 GET /v1beta/models（x-goog-api-key，跟随 nextPageToken，最多翻 20 页），
-// 只保留 supportedGenerationMethods 为空或支持 generateContent / streamGenerateContent 的模型，并去掉 models/ 前缀。
-//
-// 复用渠道共享 client，仅通过请求 context 限时，不修改 client.Timeout。
+// fetchUpstreamModelsForTarget 按完整上游目标（监控渠道或直连 Provider）与协议拉取模型列表，
+// 复用实际转发的鉴权风格（bearer / x_api_key / both）、Provider 自定义头与 UA 策略，并使用防跨 host 密钥泄露的重定向副本 client。
+func (svc *core) fetchUpstreamModelsForTarget(ctx context.Context, target *upstreamTarget, userAgent, upstreamProtocol string) ([]string, error) {
+	if target == nil {
+		return nil, errors.New("upstream target is nil")
+	}
+	proto := normalizeUpstreamProtocol(upstreamProtocol)
+	if proto == storage.GatewayUpstreamProtocolGemini {
+		return svc.fetchGeminiUpstreamModelsForTarget(ctx, target, userAgent)
+	}
+	upKind := protocol.KindOpenAIChat
+	if proto == storage.GatewayUpstreamProtocolAnthropic {
+		upKind = protocol.KindAnthropic
+	}
+	return svc.fetchOpenAIUpstreamModelsForTarget(ctx, target, userAgent, upKind)
+}
+
+func (svc *core) prepareDiscoveryTarget(target *upstreamTarget, userAgent string) *upstreamTarget {
+	cp := *target
+	cp.BaseURL = strings.TrimRight(cp.BaseURL, "/")
+	if cp.BaseURL == "" && cp.Channel != nil {
+		cp.BaseURL = strings.TrimRight(cp.Channel.SiteURL, "/")
+	}
+	if cp.BaseURL == "" && cp.Provider != nil {
+		cp.BaseURL = strings.TrimRight(cp.Provider.BaseURL, "/")
+	}
+	cp.UserAgentOverride = strings.TrimSpace(userAgent)
+	return &cp
+}
+
+// fetchGeminiUpstreamModels 拉取 Gemini 原生上游 GET /v1beta/models（监控渠道快捷入口）。
 func (svc *core) fetchGeminiUpstreamModels(ctx context.Context, ch *storage.Channel, apiKey, userAgent string) ([]string, error) {
-	client := svc.httpClientForChannel(ch)
+	baseURL := ""
+	if ch != nil {
+		baseURL = strings.TrimRight(ch.SiteURL, "/")
+	}
+	return svc.fetchGeminiUpstreamModelsForTarget(ctx, &upstreamTarget{
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Channel: ch,
+	}, userAgent)
+}
+
+// fetchGeminiUpstreamModelsForTarget 拉取 Gemini 原生上游 GET /v1beta/models（遵循目标鉴权方式与自定义头，跟随 nextPageToken，最多翻 20 页），
+// 只保留 supportedGenerationMethods 为空或支持 generateContent / streamGenerateContent 的模型，并去掉 models/ 前缀。
+// 遇到重复/循环 pageToken 或超出页数上限时返回明确不完整错误，避免静默截断。
+//
+// 克隆共享 client 副本（同 Transport，不修改共享 client 的 Timeout / CheckRedirect），通过请求 context 限时。
+func (svc *core) fetchGeminiUpstreamModelsForTarget(ctx context.Context, target *upstreamTarget, userAgent string) ([]string, error) {
+	reqTarget := svc.prepareDiscoveryTarget(target, userAgent)
+	client := discoveryHTTPClient(svc.httpClientForTarget(reqTarget.Channel, reqTarget.Provider))
 	ctx, cancel := context.WithTimeout(ctx, upstreamModelsTimeout)
 	defer cancel()
 
-	base := strings.TrimRight(ch.SiteURL, "/") + "/v1beta/models"
-	ua := withDefaultUserAgent(userAgent, svc.defaultUpstreamUserAgent())
+	base := reqTarget.BaseURL + "/v1beta/models"
+	defaultUA := svc.defaultUpstreamUserAgent()
 	var out []string
 	pageToken := ""
+	seenTokens := map[string]struct{}{}
 	for range geminiUpstreamModelsMaxPages {
 		q := url.Values{}
 		q.Set("pageSize", strconv.Itoa(geminiMaxPageSize))
@@ -206,9 +318,9 @@ func (svc *core) fetchGeminiUpstreamModels(ctx context.Context, ch *storage.Chan
 		if err != nil {
 			return nil, fmt.Errorf("build GET %s: %w", base, err)
 		}
-		req.Header.Set("x-goog-api-key", apiKey)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", ua)
+		req.Header.Set("User-Agent", defaultUA)
+		applyUpstreamAuthAndHeaders(req.Header, reqTarget, protocol.KindGemini)
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("GET %s: %w", base, err)
@@ -246,12 +358,19 @@ func (svc *core) fetchGeminiUpstreamModels(ctx context.Context, ch *storage.Chan
 			out = append(out, id)
 		}
 		next := strings.TrimSpace(parsed.NextPageToken)
-		if next == "" || next == pageToken {
-			break
+		if next == "" {
+			return out, nil
 		}
+		if next == pageToken {
+			return nil, fmt.Errorf("GET %s: incomplete models pagination: repeated pageToken %q", base, next)
+		}
+		if _, dup := seenTokens[next]; dup {
+			return nil, fmt.Errorf("GET %s: incomplete models pagination: cyclic pageToken %q", base, next)
+		}
+		seenTokens[next] = struct{}{}
 		pageToken = next
 	}
-	return out, nil
+	return nil, fmt.Errorf("GET %s: incomplete models pagination: exceeded max %d pages", base, geminiUpstreamModelsMaxPages)
 }
 
 func geminiSupportsGenerate(methods []string) bool {
@@ -266,35 +385,48 @@ func geminiSupportsGenerate(methods []string) bool {
 	return false
 }
 
-// fetchUpstreamModels 拉取上游 /v1/models。
+// fetchUpstreamModels 拉取上游 /v1/models（监控渠道快捷入口）。
 // userAgent 为组+路由解析结果；空则回落默认 UA（无客户端可透传）。
 //
-// 用的是和转发共享的 client（连接池复用），所以超时只能加在本次请求的 context 上，
-// 绝不能改 client.Timeout：那会让之后所有经它转发的流在 30 秒处被掐断。
+// 克隆共享 client 副本（连接池复用），超时加在本次请求的 context 上，
+// 绝不改共享 client 的 Timeout / CheckRedirect。
 func (svc *core) fetchUpstreamModels(ctx context.Context, ch *storage.Channel, apiKey, userAgent string) ([]string, error) {
-	client := svc.httpClientForChannel(ch)
+	baseURL := ""
+	if ch != nil {
+		baseURL = strings.TrimRight(ch.SiteURL, "/")
+	}
+	return svc.fetchOpenAIUpstreamModelsForTarget(ctx, &upstreamTarget{
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Channel: ch,
+	}, userAgent, protocol.KindOpenAIChat)
+}
+
+func (svc *core) fetchOpenAIUpstreamModelsForTarget(ctx context.Context, target *upstreamTarget, userAgent string, upKind protocolKind) ([]string, error) {
+	reqTarget := svc.prepareDiscoveryTarget(target, userAgent)
+	client := discoveryHTTPClient(svc.httpClientForTarget(reqTarget.Channel, reqTarget.Provider))
 	ctx, cancel := context.WithTimeout(ctx, upstreamModelsTimeout)
 	defer cancel()
-	url := strings.TrimRight(ch.SiteURL, "/") + "/v1/models"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	fullURL := reqTarget.BaseURL + "/v1/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build GET %s: %w", url, err)
+		return nil, fmt.Errorf("build GET %s: %w", fullURL, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", withDefaultUserAgent(userAgent, svc.defaultUpstreamUserAgent()))
+	req.Header.Set("User-Agent", svc.defaultUpstreamUserAgent())
+	applyUpstreamAuthAndHeaders(req.Header, reqTarget, upKind)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", url, err)
+		return nil, fmt.Errorf("GET %s: %w", fullURL, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: read body: %w", url, err)
+		return nil, fmt.Errorf("GET %s: read body: %w", fullURL, err)
 	}
 	if resp.StatusCode >= 400 {
 		// 保留 URL + 状态码 + 上游 body 摘要，便于模型同步结果页排查（如 base_url 多写/少写 /v1）
-		return nil, fmt.Errorf("GET %s: %w", url, connector.HTTPStatusError(resp.StatusCode, body))
+		return nil, fmt.Errorf("GET %s: %w", fullURL, connector.HTTPStatusError(resp.StatusCode, body))
 	}
 	var parsed struct {
 		Data []struct {
@@ -307,9 +439,9 @@ func (svc *core) fetchUpstreamModels(ctx context.Context, ch *storage.Channel, a
 			snippet = truncateRunes(string(body), 200)
 		}
 		if snippet == "" {
-			return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON: %w", url, resp.StatusCode, err)
+			return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON: %w", fullURL, resp.StatusCode, err)
 		}
-		return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON (%v): %s", url, resp.StatusCode, err, snippet)
+		return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON (%v): %s", fullURL, resp.StatusCode, err, snippet)
 	}
 	out := make([]string, 0, len(parsed.Data))
 	for _, d := range parsed.Data {

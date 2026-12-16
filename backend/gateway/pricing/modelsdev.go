@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -91,7 +92,10 @@ func trimModelsDev(body []byte) (map[string]modelsDevProvider, error) {
 		}
 		models := make(map[string]modelsDevModel, len(p.Models))
 		for name, m := range p.Models {
-			if m.Cost == nil || m.Cost.Input == nil || m.Cost.Output == nil {
+			if m.Cost == nil {
+				continue
+			}
+			if (m.Cost.Input == nil || m.Cost.Output == nil) && !modelsDevCostHasAnyPrice(m.Cost) {
 				continue
 			}
 			models[name] = modelsDevModel{Cost: m.Cost, Status: m.Status}
@@ -140,6 +144,32 @@ func perToken(v *float64) float64 {
 	return *v / 1e6
 }
 
+func positivePtr(v *float64) bool {
+	return v != nil && *v > 0
+}
+
+func modelsDevCostHasAnyPrice(cost *modelsDevCost) bool {
+	if cost == nil {
+		return false
+	}
+	if positivePtr(cost.Input) || positivePtr(cost.Output) ||
+		positivePtr(cost.CacheRead) || positivePtr(cost.CacheWrite) ||
+		positivePtr(cost.Reasoning) {
+		return true
+	}
+	for _, t := range cost.Tiers {
+		if t.Tier.Type != "context" || t.Tier.Size <= 0 {
+			continue
+		}
+		if positivePtr(t.Input) || positivePtr(t.Output) ||
+			positivePtr(t.CacheRead) || positivePtr(t.CacheWrite) ||
+			positivePtr(t.Reasoning) {
+			return true
+		}
+	}
+	return false
+}
+
 func modelsDevPricing(provider, name string, cost *modelsDevCost) ModelPricing {
 	p := ModelPricing{
 		ModelName:                  strings.ToLower(name),
@@ -184,8 +214,9 @@ func (c *Catalog) loadModelsDev(body []byte) (map[string]modelsDevProvider, erro
 }
 
 type modelsDevETagMeta struct {
-	URL  string `json:"url"`
-	ETag string `json:"etag"`
+	URL    string `json:"url"`
+	ETag   string `json:"etag"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 func parseModelsDevETagFile(raw []byte) (meta modelsDevETagMeta, structured bool) {
@@ -198,6 +229,7 @@ func parseModelsDevETagFile(raw []byte) (meta modelsDevETagMeta, structured bool
 		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
 			parsed.URL = strings.TrimSpace(parsed.URL)
 			parsed.ETag = strings.TrimSpace(parsed.ETag)
+			parsed.SHA256 = strings.TrimSpace(parsed.SHA256)
 			return parsed, true
 		}
 	}
@@ -288,6 +320,17 @@ func (c *Catalog) loadModelsDevCached() error {
 		c.mu.Unlock()
 		return err
 	}
+	if structured && meta.SHA256 != "" {
+		sum := sha256.Sum256(body)
+		if !strings.EqualFold(fmt.Sprintf("%x", sum), meta.SHA256) {
+			c.mu.Lock()
+			c.modelsDevETag = ""
+			c.modelsDevETagURL = ""
+			c.modelsDevCacheDir = ""
+			c.mu.Unlock()
+			return errors.New("cached models.dev content hash mismatch")
+		}
+	}
 	providers, err := trimModelsDev(body)
 	if err != nil {
 		return fmt.Errorf("parse cached models.dev prices: %w", err)
@@ -376,7 +419,12 @@ func (c *Catalog) syncModelsDevWithClient(parent context.Context, cfg config.Pri
 		return false, err
 	}
 	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
-	metaBytes, err := json.Marshal(modelsDevETagMeta{URL: targetURL, ETag: newETag})
+	cacheSum := sha256.Sum256(trimmed)
+	metaBytes, err := json.Marshal(modelsDevETagMeta{
+		URL:    targetURL,
+		ETag:   newETag,
+		SHA256: fmt.Sprintf("%x", cacheSum),
+	})
 	if err != nil {
 		return false, err
 	}

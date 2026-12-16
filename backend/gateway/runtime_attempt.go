@@ -6,9 +6,11 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -75,10 +77,11 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 		at.upstreamModel, suffixIntent = base, intent
 	}
 	at.reasoningIntent = suffixIntent
-	bodyIntent := req.bodyReasoningIntent
-	if !bodyIntent.IsSet() {
-		bodyIntent = protocol.RequestIntent(kind, req.body)
+	if !req.bodyReasoningIntentParsed {
+		req.bodyReasoningIntent = protocol.RequestIntent(kind, req.body)
+		req.bodyReasoningIntentParsed = true
 	}
+	bodyIntent := req.bodyReasoningIntent
 	finalIntent := bodyIntent
 	fromSuffix := false
 	if suffixIntent.IsSet() {
@@ -106,23 +109,32 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 		(at.upstreamModel != req.model || (req.rawModel != "" && at.upstreamModel != req.rawModel)) {
 		body = rewriteMultipartModel(req.contentType, req.body, at.upstreamModel)
 	}
+	// 入站 Anthropic body 原生 thinking.disabled（无模型后缀）转 OpenAI 家族时不下发 reasoning_effort:none，
+	// 保持原 anthropicIntentToOpenAIEffort 的旧模型兼容行为；客户端或映射目标显式后缀 (none) 仍按统一语义下发 none。
+	omitAnthropicDisabledForOpenAI := !fromSuffix &&
+		protocol.NormalizeKind(kind) == protocol.KindAnthropic &&
+		finalIntent.Mode == protocol.ReasoningNone &&
+		protocol.IsOpenAIFamily(at.upstreamKind)
+
 	// 跨协议转 Anthropic 且存在最终推理意图时，先剥离源推理字段再转换，
 	// 避免 relaykit / legacy 提前抬高 max_tokens 或丢掉 temperature / top_p，再由 ApplyReasoningIntentForModel 统一渲染。
+	// 入站 Anthropic disabled 转 OpenAI 时也先剥离，确保两引擎都不写入 reasoning_effort:none。
 	bodyForPlan := body
 	if !protocol.IsPassthroughEndpoint(path) && finalIntent.IsSet() &&
 		protocol.NeedsBodyConvert(kind, at.upstreamKind) &&
-		protocol.NormalizeKind(at.upstreamKind) == protocol.KindAnthropic {
+		(protocol.NormalizeKind(at.upstreamKind) == protocol.KindAnthropic || omitAnthropicDisabledForOpenAI) {
 		bodyForPlan = protocol.StripRequestReasoning(kind, body)
 	}
 	fwdBody, upstreamPath, plan, convErr := planUpstreamRequest(req.convCtx, bodyForPlan, kind, at.upstreamKind, req.model, at.upstreamModel, req.stream, path)
-	appliedIntent := false
 	if convErr == nil && !protocol.IsPassthroughEndpoint(path) && finalIntent.IsSet() && (plan.Converted || fromSuffix) {
-		var applyErr error
-		fwdBody, applyErr = protocol.ApplyReasoningIntentForModel(at.upstreamKind, fwdBody, finalIntent, at.upstreamModel)
-		if applyErr != nil {
-			convErr = &errProtocolConvert{err: applyErr}
+		if omitAnthropicDisabledForOpenAI {
+			fwdBody = protocol.StripRequestReasoning(at.upstreamKind, fwdBody)
 		} else {
-			appliedIntent = true
+			var applyErr error
+			fwdBody, applyErr = protocol.ApplyReasoningIntentForModel(at.upstreamKind, fwdBody, finalIntent, at.upstreamModel)
+			if applyErr != nil {
+				convErr = &errProtocolConvert{err: applyErr}
+			}
 		}
 	}
 	if convErr != nil {
@@ -176,75 +188,48 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 	at.meta.ProtocolConverted = plan.Converted
 	at.meta.UpstreamURL = joinUpstreamURL(target.BaseURL, upstreamPath)
 	at.meta.BillingInput = req.billing
-	if !protocol.IsPassthroughEndpoint(path) {
+	if !protocol.IsPassthroughEndpoint(path) && looksLikeJSONObject(fwdBody) {
 		at.reasoningEffort = effectiveAttemptReasoningEffort(
 			at.upstreamKind, at.upstreamModel, req.model, fwdBody,
-			finalIntent, appliedIntent, req.thinkingEnabled,
+			finalIntent, at.stripThinking,
 		)
 		at.meta.ReasoningEffort = at.reasoningEffort
 	}
 	return attemptProceed
 }
 
-// effectiveAttemptReasoningEffort 计算本次上游尝试实际生效的推理强度标签，
+// effectiveAttemptReasoningEffort 从最终发往上游的请求 body 计算本次尝试实际生效的推理强度标签，
 // 用于用量日志展示、计费倍率（ReasoningEffortMultipliers）与模型测试回读。
 func effectiveAttemptReasoningEffort(
 	upstreamKind protocolKind,
 	upstreamModel, requestedModel string,
 	fwdBody []byte,
 	finalIntent protocol.ReasoningIntent,
-	appliedIntent bool,
-	thinkingEnabled bool,
+	strippedThinking bool,
 ) string {
 	upKind := protocol.NormalizeKind(upstreamKind)
-	if appliedIntent {
-		switch upKind {
-		case protocol.KindAnthropic:
-			maxTokens := int(gjson.GetBytes(fwdBody, "max_tokens").Int())
-			return protocol.EffectiveReasoningLabel(upKind, finalIntent, maxTokens)
-		case protocol.KindGemini:
-			if rendered := protocol.RequestIntent(protocol.KindGemini, fwdBody); rendered.IsSet() {
-				return rendered.Label()
-			}
-			return ""
-		default:
-			return protocol.EffectiveReasoningLabel(upKind, finalIntent, 0)
-		}
+	if eff := protocol.EffectiveReasoningFromBody(upKind, fwdBody); eff != "" {
+		return eff
 	}
-	// 同协议透传（未改写原生 body）：按目标协议原生语义提取生效档位
-	switch upKind {
-	case protocol.KindAnthropic:
-		if looksLikeJSONObject(fwdBody) {
-			if e := normalizeClaudeOutputEffort(gjson.GetBytes(fwdBody, "output_config.effort").String()); e != "" {
-				return e
-			}
-			thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(fwdBody, "thinking.type").String()))
-			switch thinkingType {
-			case "disabled":
-				return "none"
-			case "enabled":
-				if budget := int(gjson.GetBytes(fwdBody, "thinking.budget_tokens").Int()); budget > 0 {
-					return protocol.BudgetToLevel(budget)
-				}
-				return ApplyThinkingEnabledEffortFallback("", true, upstreamModel, requestedModel)
-			case "adaptive":
-				if fb := ApplyThinkingEnabledEffortFallback("", true, upstreamModel, requestedModel); fb != "" {
-					return fb
-				}
-				return "high"
-			}
-		}
-	default:
-		if finalIntent.IsSet() {
-			return protocol.EffectiveReasoningLabel(upKind, finalIntent, 0)
-		}
+	// 签名降级重试已删除 thinking 块：不再沿用原意图或回退模型名，计费倍率回归默认 1x。
+	if strippedThinking {
+		return ""
 	}
-	// 未显式指定推理参数：尝试从模型名末段推导（如 o3-high）或国产 thinking-enabled 兜底
+	// 最终 body 仍含 thinking.type=enabled/adaptive 且无显式 budget/effort（如国产模型）：按白名单兜底 high。
+	if bodyHasThinkingEnabled(fwdBody) {
+		return ApplyThinkingEnabledEffortFallback("", true, upstreamModel, requestedModel)
+	}
+	// 请求带了显式意图但最终 body 未写入（如 Anthropic max_tokens 压掉 thinking、OpenAI auto 或 Anthropic disabled 省略、Gemini 2.0 剥离）：
+	// 视为未生效，不回退到模型名推导。
+	if finalIntent.IsSet() {
+		return ""
+	}
+	// 未显式指定推理参数：尝试从模型名末段推导（如 o3-high）。
 	derived := deriveReasoningEffortFromModel(upstreamModel)
 	if derived == "" {
 		derived = deriveReasoningEffortFromModel(requestedModel)
 	}
-	return ApplyThinkingEnabledEffortFallback(derived, thinkingEnabled, upstreamModel, requestedModel)
+	return derived
 }
 
 // sendAttempt 发给上游。流式边读上游 SSE 边写客户端（Committed 后禁止 retry/failover）；非流式整包读回。
@@ -404,6 +389,9 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 			effectiveStatus = semStatus
 			effectiveErr = nil
 			safeEmptyBody = safeEmptyStreamErrorBody(out.Body, req.in.Kind, at.upstreamKind, at.plan != nil && at.plan.Converted, semStatus)
+		} else {
+			// 非结构化或超长截断后无法识别的空流：对外错误与 lastErr 仅保留安全摘要，绝不拼入原始非 SSE 文本。
+			effectiveErr = errEmptyUpstreamStream
 		}
 	}
 	var errInfo usageErrorInfo
@@ -437,7 +425,14 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 		}
 		st.lastErr = fmt.Errorf("upstream status %d: %s", effectiveStatus, errInfo.Summary)
 	}
-	failed := usageOutcome{status: effectiveStatus, errInfo: errInfo, durationMS: out.durationMS, firstTokenMS: out.FirstTokenMS, err: effectiveErr}
+	failed := usageOutcome{
+		tokens:       out.Tokens,
+		status:       effectiveStatus,
+		errInfo:      errInfo,
+		durationMS:   out.durationMS,
+		firstTokenMS: out.FirstTokenMS,
+		err:          effectiveErr,
+	}
 
 	// thinking 签名错误：去掉 thinking 块在同一路由补试一次，不占组配置的重试次数（同 sub2api）
 	if !clientCanceled && shouldRetryWithoutThinking(at, out) {
@@ -506,12 +501,125 @@ func (rt *Runtime) handleAttemptFailure(req *relayRequest, at *relayAttempt, st 
 	return attemptNextRoute
 }
 
+// maxSafeEmptyStreamErrorBytes 对外回显的空流安全错误消息字节上限。
+const maxSafeEmptyStreamErrorBytes = 512
+
+var (
+	reTruncJSONErrMarker = regexp.MustCompile(`(?i)"error"\s*:\s*[\{"]|"type"\s*:\s*"error"`)
+	reTruncJSONStatusNum = regexp.MustCompile(`(?i)"(?:status_code|status|code)"\s*:\s*"?([45]\d{2})"?`)
+	reTruncJSONTypeField = regexp.MustCompile(`(?i)"(?:type|status|code)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"`)
+	reTruncJSONMsgField  = regexp.MustCompile(`(?i)"message"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)(?:"|$)`)
+	reTruncJSONErrStr    = regexp.MustCompile(`(?i)"error"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)(?:"|$)`)
+)
+
+func unescapeTruncatedJSONString(raw string) string {
+	bs := 0
+	for i := len(raw) - 1; i >= 0 && raw[i] == '\\'; i-- {
+		bs++
+	}
+	if bs%2 == 1 {
+		raw = raw[:len(raw)-1]
+	}
+	var out string
+	if err := json.Unmarshal([]byte(`"`+raw+`"`), &out); err == nil {
+		return out
+	}
+	return raw
+}
+
+// extractTruncatedJSONErrorFields 从被 maxNonSSEErrorText 截断而失效的 JSON 错误前缀中尽力提取错误类型、状态码与消息。
+func extractTruncatedJSONErrorFields(raw []byte) (hasMarker bool, statusCode int, types []string, msg string) {
+	s := string(raw)
+	if !reTruncJSONErrMarker.MatchString(s) {
+		return false, 0, nil, ""
+	}
+	hasMarker = true
+	if m := reTruncJSONStatusNum.FindStringSubmatch(s); len(m) > 1 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 400 && n <= 599 {
+			statusCode = n
+		}
+	}
+	for _, m := range reTruncJSONTypeField.FindAllStringSubmatch(s, -1) {
+		if len(m) > 1 {
+			if v := strings.TrimSpace(unescapeTruncatedJSONString(m[1])); v != "" {
+				types = append(types, v)
+			}
+		}
+	}
+	if m := reTruncJSONMsgField.FindStringSubmatch(s); len(m) > 1 {
+		msg = strings.TrimSpace(unescapeTruncatedJSONString(m[1]))
+	} else if m := reTruncJSONErrStr.FindStringSubmatch(s); len(m) > 1 {
+		msg = strings.TrimSpace(unescapeTruncatedJSONString(m[1]))
+	}
+	return hasMarker, statusCode, types, msg
+}
+
+func classifyEmptyStreamErrorStatus(combined string) int {
+	combined = strings.ToLower(strings.TrimSpace(combined))
+	switch {
+	case strings.Contains(combined, "insufficient_quota"),
+		strings.Contains(combined, "rate_limit"),
+		strings.Contains(combined, "resource_exhausted"):
+		return http.StatusTooManyRequests
+	case strings.Contains(combined, "authentication"),
+		strings.Contains(combined, "unauthenticated"),
+		strings.Contains(combined, "invalid_api_key"),
+		strings.Contains(combined, "unauthorized"):
+		return http.StatusUnauthorized
+	case strings.Contains(combined, "permission"),
+		strings.Contains(combined, "forbidden"):
+		return http.StatusForbidden
+	case strings.Contains(combined, "invalid_request"),
+		strings.Contains(combined, "invalid_argument"):
+		return http.StatusBadRequest
+	case strings.Contains(combined, "overloaded"):
+		return 529
+	case strings.Contains(combined, "not_found"):
+		return http.StatusNotFound
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// extractEmptyStreamErrorFields 从完整或超长截断的空流 JSON 错误体中提取 (type, message, code)。
+func extractEmptyStreamErrorFields(body []byte) (typ, msg string, code int) {
+	trim := bytes.TrimSpace(body)
+	if len(trim) == 0 || (trim[0] != '{' && trim[0] != '[') {
+		return "", "", 0
+	}
+	if gjson.ValidBytes(trim) {
+		return extractUpstreamError(trim)
+	}
+	hasMarker, statusCode, types, truncMsg := extractTruncatedJSONErrorFields(trim)
+	if !hasMarker {
+		return "", "", 0
+	}
+	for _, t := range types {
+		if !strings.EqualFold(t, "error") {
+			typ = t
+			break
+		}
+	}
+	return typ, truncMsg, statusCode
+}
+
 // emptyStreamJSONErrorStatus 解析 200 空流里夹带的上游结构化 JSON 错误体，提取语义 HTTP 状态码。
-// 覆盖 OpenAI / Anthropic / Gemini（含数组形态）；非结构化错误体返回 ok=false。
+// 覆盖 OpenAI / Anthropic / Gemini（含数组形态及超 maxNonSSEErrorText 被截断的 JSON 前缀）；
+// 非结构化错误体返回 ok=false。
 func emptyStreamJSONErrorStatus(body []byte) (int, bool) {
 	trim := bytes.TrimSpace(body)
-	if len(trim) == 0 || (trim[0] != '{' && trim[0] != '[') || !gjson.ValidBytes(trim) {
+	if len(trim) == 0 || (trim[0] != '{' && trim[0] != '[') {
 		return 0, false
+	}
+	if !gjson.ValidBytes(trim) {
+		hasMarker, statusCode, types, _ := extractTruncatedJSONErrorFields(trim)
+		if !hasMarker {
+			return 0, false
+		}
+		if statusCode >= 400 && statusCode <= 599 {
+			return statusCode, true
+		}
+		return classifyEmptyStreamErrorStatus(strings.Join(types, " ")), true
 	}
 	if trim[0] == '[' {
 		arr := gjson.ParseBytes(trim).Array()
@@ -548,44 +656,44 @@ func emptyStreamJSONErrorStatus(body []byte) (int, bool) {
 		}
 	}
 	codeStr, typStr, _ := upstreamErrorFields(trim)
-	combined := strings.ToLower(strings.TrimSpace(typStr + " " + codeStr))
-	switch {
-	case strings.Contains(combined, "insufficient_quota"),
-		strings.Contains(combined, "rate_limit"),
-		strings.Contains(combined, "resource_exhausted"):
-		return http.StatusTooManyRequests, true
-	case strings.Contains(combined, "authentication"),
-		strings.Contains(combined, "unauthenticated"),
-		strings.Contains(combined, "invalid_api_key"),
-		strings.Contains(combined, "unauthorized"):
-		return http.StatusUnauthorized, true
-	case strings.Contains(combined, "permission"),
-		strings.Contains(combined, "forbidden"):
-		return http.StatusForbidden, true
-	case strings.Contains(combined, "invalid_request"),
-		strings.Contains(combined, "invalid_argument"):
-		return http.StatusBadRequest, true
-	case strings.Contains(combined, "overloaded"):
-		return 529, true
-	case strings.Contains(combined, "not_found"):
-		return http.StatusNotFound, true
-	default:
-		return http.StatusBadGateway, true
-	}
+	return classifyEmptyStreamErrorStatus(typStr + " " + codeStr), true
 }
 
-// safeEmptyStreamErrorBody 把 200 空流夹带的上游 JSON 错误经 convertErrorBody 转为安全客户端错误体，
-// 仅保留错误类型与截断后的 message，避免回显敏感字段或原始大段 JSON。
-func safeEmptyStreamErrorBody(body []byte, client, upstream protocolKind, converted bool, status int) []byte {
-	norm := convertErrorBody(body, client, upstream, converted)
-	typ, msg, code := extractUpstreamError(norm)
-	if msg == "" {
-		_, msg, _ = extractUpstreamError(body)
+func sanitizeEmptyStreamErrorType(typ string) string {
+	typ = strings.TrimSpace(redactSensitiveText(typ))
+	if typ == "" || len(typ) > 64 || strings.ContainsAny(typ, " \t\r\n[]{}") {
+		return ""
 	}
-	if msg == "" {
+	return typ
+}
+
+// safeEmptyStreamErrorBody 把 200 空流夹带的上游 JSON 错误（含超长截断体）转为安全客户端错误体：
+// 仅保留脱敏后的错误类型与截断（<=512B）且脱敏后的 message，绝不回显原始非 SSE 文本、header 或密钥。
+func safeEmptyStreamErrorBody(body []byte, client, upstream protocolKind, converted bool, status int) []byte {
+	var typ, msg string
+	var code int
+	if gjson.ValidBytes(bytes.TrimSpace(body)) {
+		norm := convertErrorBody(body, client, upstream, converted)
+		typ, msg, code = extractUpstreamError(norm)
+	}
+	if msg == "" || typ == "" {
+		rawTyp, rawMsg, rawCode := extractEmptyStreamErrorFields(body)
+		if typ == "" {
+			typ = rawTyp
+		}
+		if msg == "" {
+			msg = rawMsg
+		}
+		if code == 0 {
+			code = rawCode
+		}
+	}
+	typ = sanitizeEmptyStreamErrorType(typ)
+	msg = redactSensitiveText(msg)
+	if strings.TrimSpace(msg) == "" {
 		msg = fmt.Sprintf("upstream returned error status %d", status)
 	}
-	msg = truncateRunes(msg, 500)
+	msg = truncateBytesUTF8(msg, maxSafeEmptyStreamErrorBytes)
 	if status >= 400 && status <= 599 {
 		code = status
 	}

@@ -70,16 +70,17 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 	bodyIntent := protocol.RequestIntent(protocol.KindOpenAIResponses, first)
 
 	req := &relayRequest{
-		c:                   c,
-		in:                  forwardRequest{Path: wsResponsesPath, Kind: protocol.KindOpenAIResponses},
-		id:                  reqID,
-		key:                 auth.Key,
-		group:               auth.Group,
-		rawModel:            rawRequestedModel,
-		model:               requestedModel,
-		reasoningIntent:     suffixIntent,
-		bodyReasoningIntent: bodyIntent,
-		stream:              true,
+		c:                         c,
+		in:                        forwardRequest{Path: wsResponsesPath, Kind: protocol.KindOpenAIResponses},
+		id:                        reqID,
+		key:                       auth.Key,
+		group:                     auth.Group,
+		rawModel:                  rawRequestedModel,
+		model:                     requestedModel,
+		reasoningIntent:           suffixIntent,
+		bodyReasoningIntent:       bodyIntent,
+		bodyReasoningIntentParsed: true,
+		stream:                    true,
 	}
 	first, err = rt.applyResponsesWebSocketSystemPrompt(req.group, req.key, first)
 	if err != nil {
@@ -106,34 +107,20 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 		writeWSResponsesFailed(ctx, client, "api_error", err.Error())
 		return
 	}
-	upHTTP := websocketHTTPClient(rt.httpClientForTarget(at.target.Channel, at.target.Provider))
-	upstream, _, err := websocket.Dial(ctx, upURL, &websocket.DialOptions{HTTPClient: upHTTP, HTTPHeader: handshake.Header})
-	if err != nil {
-		writeWSResponsesFailed(ctx, client, "upstream_error", "failed to connect upstream: "+err.Error())
-		return
-	}
-	defer upstream.CloseNow()
 
 	first = RewriteModelInBody(first, at.upstreamModel)
-	appliedIntent := false
 	finalIntent := req.bodyReasoningIntent
 	if at.reasoningIntent.IsSet() {
 		finalIntent = at.reasoningIntent
 		if updated, applyErr := protocol.ApplyReasoningIntentForModel(protocol.KindOpenAIResponses, first, at.reasoningIntent, at.upstreamModel); applyErr == nil {
 			first = updated
-			appliedIntent = true
 		}
 	}
-	if err := upstream.Write(ctx, websocket.MessageText, first); err != nil {
-		writeWSResponsesFailed(ctx, client, "upstream_error", "failed to send response.create: "+err.Error())
-		return
-	}
-
 	facts := scanRequestFacts(wsResponsesPath, first)
 	req.serviceTier, req.billing = facts.serviceTier, facts.billing
 	req.reasoningEffort = effectiveAttemptReasoningEffort(
 		protocol.KindOpenAIResponses, at.upstreamModel, req.model, first,
-		finalIntent, appliedIntent, facts.thinkingEnabled,
+		finalIntent, false,
 	)
 	at.meta = usageRecordMeta{
 		InboundEndpoint: wsResponsesPath, UpstreamEndpoint: wsResponsesPath,
@@ -141,7 +128,27 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 		ServiceTier: req.serviceTier, ReasoningEffort: req.reasoningEffort, UpstreamURL: upURL,
 		Attempt: 1, AttemptKind: attemptKindPrimary, BillingInput: req.billing,
 	}
-	rt.relayResponsesWebSocket(ctx, &wsRelay{req: req, at: at, client: client, upstream: upstream})
+	ws := &wsRelay{req: req, at: at, client: client, started: time.Now()}
+
+	upHTTP := websocketHTTPClient(rt.httpClientForTarget(at.target.Channel, at.target.Provider))
+	upstream, _, err := websocket.Dial(ctx, upURL, &websocket.DialOptions{HTTPClient: upHTTP, HTTPHeader: handshake.Header})
+	if err != nil {
+		errMsg := "failed to connect upstream: " + err.Error()
+		rt.recordResponsesWebSocket(ws, pricing.UsageTokens{}, false, "transport", errMsg)
+		writeWSResponsesFailed(ctx, client, "upstream_error", redactSensitiveText(errMsg))
+		return
+	}
+	defer upstream.CloseNow()
+	ws.upstream = upstream
+
+	if err := upstream.Write(ctx, websocket.MessageText, first); err != nil {
+		errMsg := "failed to send response.create: " + err.Error()
+		rt.recordResponsesWebSocket(ws, pricing.UsageTokens{}, false, "transport", errMsg)
+		writeWSResponsesFailed(ctx, client, "upstream_error", redactSensitiveText(errMsg))
+		return
+	}
+
+	rt.relayResponsesWebSocket(ctx, ws)
 }
 
 // selectWSResponsesRoute 按倍率顺序取第一条上游协议为 Responses 的路由（会话中途不能换协议，也不顺延）。
@@ -210,7 +217,9 @@ func (rt *Runtime) relayResponsesWebSocket(ctx context.Context, ws *wsRelay) {
 	go wsReadLoop(ctx, ws.upstream, upMessages)
 	go wsReadLoop(ctx, ws.client, clientMessages)
 
-	ws.started = time.Now()
+	if ws.started.IsZero() {
+		ws.started = time.Now()
+	}
 	clientCh := clientMessages
 	for {
 		select {
@@ -300,12 +309,16 @@ func (rt *Runtime) recordResponsesWebSocket(ws *wsRelay, tokens pricing.UsageTok
 	if !success {
 		status = http.StatusBadGateway
 	}
+	var durationMS int64
+	if !ws.started.IsZero() {
+		durationMS = time.Since(ws.started).Milliseconds()
+	}
 	rt.recordAttempt(ws.req, ws.at, usageOutcome{
 		tokens:     tokens,
 		status:     status,
 		success:    success,
-		errInfo:    usageErrorInfo{Type: errType, Summary: errText},
-		durationMS: time.Since(ws.started).Milliseconds(),
+		errInfo:    usageErrorInfo{Type: errType, Summary: redactSensitiveText(errText)},
+		durationMS: durationMS,
 	})
 }
 

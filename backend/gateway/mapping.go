@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
@@ -94,6 +95,90 @@ func ResolveModelWithIntent(requested string, maps ...map[string]string) (upstre
 func ResolveModel(requested string, maps ...map[string]string) (upstream string, chain string) {
 	upstream, chain, _ = ResolveModelWithIntent(requested, maps...)
 	return upstream, chain
+}
+
+// modelMappingBase 去掉空白、Gemini models/ 前缀与推理后缀，返回基础模型名。
+func modelMappingBase(m string) string {
+	m = protocol.GeminiModelID(m)
+	base, _ := protocol.ParseReasoningSuffix(m)
+	return strings.TrimSpace(base)
+}
+
+func modelMappingBaseEqual(a, b string) bool {
+	ba, bb := modelMappingBase(a), modelMappingBase(b)
+	return ba != "" && strings.EqualFold(ba, bb)
+}
+
+// reverseMapUpstreamModels 把上游返回的模型名反向映射回客户端模型名，
+// 兼容带推理后缀的映射目标（如 alias -> gemini-2.5-pro(high)）与多层映射（routeMapping -> groupMapping）。
+// 命中显式别名时返回按字典序排序的全部别名；无别名命中时返回上游基础模型名本身。
+func reverseMapUpstreamModels(upstreamModel string, routeMapping, groupMapping ModelMap) []string {
+	m := strings.TrimSpace(upstreamModel)
+	if m == "" {
+		return nil
+	}
+	keySet := make(map[string]struct{}, len(routeMapping)+len(groupMapping))
+	for k := range routeMapping {
+		if k = strings.TrimSpace(k); k != "" && k != "*" {
+			keySet[k] = struct{}{}
+		}
+	}
+	for k := range groupMapping {
+		if k = strings.TrimSpace(k); k != "" && k != "*" {
+			keySet[k] = struct{}{}
+		}
+	}
+	if len(keySet) == 0 {
+		return []string{m}
+	}
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var aliases []string
+	for _, alias := range keys {
+		resolved, _ := ResolveModel(alias, routeMapping, groupMapping)
+		if modelMappingBaseEqual(resolved, m) {
+			aliases = append(aliases, alias)
+		}
+	}
+	if len(aliases) > 0 {
+		return aliases
+	}
+	return []string{m}
+}
+
+// matchGroupModelID 在组对外模型列表里查找单模型（兼容 models/ 前缀与推理后缀）：
+// 精确匹配优先；否则按剥离推理后缀后的基础名匹配（同时兼容列表项带后缀的情况）。
+// 返回 (对外展示 ID, baseModelId, 是否命中)。
+func matchGroupModelID(ids []string, rawID string) (matchedID, baseModelID string, ok bool) {
+	id := protocol.GeminiModelID(rawID)
+	if id == "" {
+		return "", "", false
+	}
+	for _, m := range ids {
+		if m == id {
+			base := modelMappingBase(m)
+			if base == "" {
+				base = m
+			}
+			return m, base, true
+		}
+	}
+	if base, intent := protocol.ParseReasoningSuffix(id); intent.IsSet() && base != "" {
+		for _, m := range ids {
+			if m == base || modelMappingBase(m) == base {
+				return id, base, true
+			}
+		}
+	}
+	for _, m := range ids {
+		if modelMappingBase(m) == id {
+			return id, id, true
+		}
+	}
+	return "", "", false
 }
 
 // RewriteModelInBody 若 body 是 JSON 对象则改写 model 字段（原地替换，不重新编码整个 body）。

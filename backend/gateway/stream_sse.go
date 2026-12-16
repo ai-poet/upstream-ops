@@ -45,12 +45,32 @@ func sseEventHasPayload(lines []string) bool {
 	return false
 }
 
-// sseEventHasDataPayload 判断 SSE 事件是否包含非空且非 [DONE] 的 data 载荷（用于首字与 commit 判定）。
-// 纯注释（:PING）、控制字段（event:/id:/retry:）、空 data: 以及仅 data: [DONE] 均不算有效载荷。
+// sseEventHasDataPayload 判断 SSE 事件是否包含非空、非 [DONE] 且非协议级保活（如 Anthropic ping）的 data 载荷
+// （用于首字与 commit 判定）。纯注释（:PING）、控制字段（event:/id:/retry:）、空 data:、仅 data: [DONE]
+// 以及 Anthropic 的 event: ping + data: {"type":"ping"} 均不算有效载荷。
 func sseEventHasDataPayload(lines []string) bool {
-	_, data := parseSSEEventLines(lines)
+	eventName, data := parseSSEEventLines(lines)
 	data = strings.TrimSpace(data)
-	return data != "" && data != "[DONE]"
+	if data == "" || data == "[DONE]" {
+		return false
+	}
+	return !isSSEPingPayload(eventName, data)
+}
+
+// isSSEPingPayload 判断 SSE 事件是否为 Anthropic 等协议级保活帧（event: ping / data: {"type":"ping"}）。
+func isSSEPingPayload(eventName, data string) bool {
+	data = strings.TrimSpace(data)
+	if data == "" {
+		return false
+	}
+	ev := strings.TrimSpace(eventName)
+	if ev != "" && !strings.EqualFold(ev, "ping") {
+		return false
+	}
+	var obj struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal([]byte(data), &obj) == nil && strings.EqualFold(strings.TrimSpace(obj.Type), "ping")
 }
 
 func sseFieldLine(trimmed string) bool {
@@ -83,24 +103,37 @@ func appendNonSSEText(buf *bytes.Buffer, lines []string) {
 	}
 }
 
-// sseBodyHasData 整包响应里是否至少有一个带内容的 data 事件（[DONE] 不算）。
+// sseBodyHasData 整包响应里是否至少有一个带内容的 data 事件（[DONE] 与 Anthropic ping 不算）。
 func sseBodyHasData(body []byte) bool {
+	eventName := ""
 	for _, line := range strings.Split(string(body), "\n") {
 		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			eventName = ""
+			continue
+		}
+		if strings.HasPrefix(trimmed, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			continue
+		}
 		if !strings.HasPrefix(trimmed, "data:") {
 			continue
 		}
-		if payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")); payload != "" && payload != "[DONE]" {
+		if payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")); payload != "" && payload != "[DONE]" && !isSSEPingPayload(eventName, payload) {
 			return true
 		}
 	}
 	return false
 }
 
-// emptyUpstreamStreamError 上游 2xx 却没有任何 SSE 事件时的错误；带上留存的非 SSE 文本。
+// emptyUpstreamStreamError 上游 2xx 却没有任何 SSE 事件时的错误；
+// 仅附带结构化 JSON 错误中脱敏截断后的安全 message 摘要，避免把原始非 SSE 文本或密钥拼进 error。
 func emptyUpstreamStreamError(nonSSE []byte) error {
-	if text := strings.TrimSpace(string(nonSSE)); text != "" {
-		return fmt.Errorf("%w: %s", errEmptyUpstreamStream, text)
+	if _, msg, _ := extractEmptyStreamErrorFields(nonSSE); msg != "" {
+		safe := truncateBytesUTF8(redactSensitiveText(msg), maxSafeEmptyStreamErrorBytes)
+		if safe != "" {
+			return fmt.Errorf("%w: %s", errEmptyUpstreamStream, safe)
+		}
 	}
 	return errEmptyUpstreamStream
 }

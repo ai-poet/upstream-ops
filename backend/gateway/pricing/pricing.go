@@ -82,9 +82,20 @@ type Tier struct {
 	PerRequestPrice float64 `json:"per_request_price"`
 }
 
-// HasTokenPrice 是否具备 token 计费单价（对齐 sub2api TokenPricingAbsent 语义）。
+// HasTokenPrice 是否具备 token 计费单价（对齐 sub2api TokenPricingAbsent 语义），
+// 覆盖基础单价、独立推理单价与上下文分档单价（基础为 0、仅 ContextTiers 有正价的模型同样有效）。
 func (p ModelPricing) HasTokenPrice() bool {
-	return p.InputPricePerToken > 0 || p.OutputPricePerToken > 0 ||
+	if p.InputPricePerToken > 0 || p.OutputPricePerToken > 0 ||
 		p.CacheCreationPricePerToken > 0 || p.CacheReadPricePerToken > 0 ||
-		p.ReasoningPricePerToken > 0
+		p.ReasoningPricePerToken > 0 {
+		return true
+	}
+	for _, t := range p.ContextTiers {
+		if t.InputPricePerToken > 0 || t.OutputPricePerToken > 0 ||
+			t.CacheReadPricePerToken > 0 || t.CacheCreationPricePerToken > 0 ||
+			t.ReasoningPricePerToken > 0 {
+			return true
+		}
+	}
+	return false
 }

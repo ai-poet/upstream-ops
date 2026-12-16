@@ -17,6 +17,8 @@ import (
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -113,17 +115,22 @@ func (rt *Runtime) handleGeminiCountTokens(c *gin.Context, model string) {
 		if upstreamModel == "" {
 			upstreamModel = model
 		}
+		upstreamID := protocol.GeminiModelID(upstreamModel)
+		if upstreamID == "" {
+			upstreamID = model
+		}
 		target, rerr := rt.resolveUpstreamTarget(&route)
 		if rerr != nil {
 			continue
 		}
-		if routeUpstreamKind(&route, target, protocol.KindGemini, upstreamModel) != protocol.KindGemini {
+		if routeUpstreamKind(&route, target, protocol.KindGemini, upstreamID) != protocol.KindGemini {
 			continue
 		}
 		applyRouteUserAgent(target, auth.Group, &route)
+		fwdBody := rewriteGeminiCountTokensModels(body, upstreamID)
 		status, _, respBody, _, ferr := rt.forwardOnce(c.Request.Context(), upstreamCall{
-			target: target, path: "/v1beta/models/" + upstreamModel + ":countTokens", method: http.MethodPost,
-			header: c.Request.Header, body: body, kind: protocol.KindGemini,
+			target: target, path: "/v1beta/models/" + upstreamID + ":countTokens", method: http.MethodPost,
+			header: c.Request.Header, body: fwdBody, kind: protocol.KindGemini,
 		})
 		if ferr == nil && status >= 200 && status < 300 && len(respBody) > 0 {
 			c.Data(status, "application/json", respBody)
@@ -183,22 +190,11 @@ func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
 
 	if rawName := strings.Trim(c.Param("model"), "/"); rawName != "" {
 		id := protocol.GeminiModelID(rawName)
-		for _, m := range ids {
-			if m == id {
-				c.JSON(http.StatusOK, geminiModelObject(m))
-				return
-			}
-		}
-		// 兼容推理后缀（如 gemini-2.5-flash(high)）：按剥离后缀后的基础模型查找
-		if base, intent := protocol.ParseReasoningSuffix(id); intent.IsSet() {
-			for _, m := range ids {
-				if m == base {
-					obj := geminiModelObject(id)
-					obj["baseModelId"] = m
-					c.JSON(http.StatusOK, obj)
-					return
-				}
-			}
+		if matched, base, ok := matchGroupModelID(ids, id); ok {
+			obj := geminiModelObject(matched)
+			obj["baseModelId"] = base
+			c.JSON(http.StatusOK, obj)
+			return
 		}
 		writeError(c, protocol.KindGemini, newGatewayError(http.StatusNotFound, "not_found_error", fmt.Sprintf("model %q not found", id)))
 		return
@@ -244,14 +240,38 @@ func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
 }
 
 func geminiModelObject(id string) gin.H {
+	base := modelMappingBase(id)
+	if base == "" {
+		base = id
+	}
 	return gin.H{
 		"name":                       "models/" + id,
-		"baseModelId":                id,
+		"baseModelId":                base,
 		"version":                    "001",
 		"displayName":                id,
 		"description":                id,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
 	}
+}
+
+// rewriteGeminiCountTokensModels 改写 Gemini countTokens 请求体里已有的 model 字段
+// （generateContentRequest.model / generate_content_request.model / 顶层 model）为最终上游模型 "models/{id}"；
+// 不包含这些字段时原样返回，避免新增字段破坏语义。
+func rewriteGeminiCountTokensModels(body []byte, upstreamModel string) []byte {
+	id := protocol.GeminiModelID(upstreamModel)
+	if len(body) == 0 || id == "" || !looksLikeJSONObject(body) {
+		return body
+	}
+	want := "models/" + id
+	out := body
+	for _, path := range []string{"model", "generateContentRequest.model", "generate_content_request.model"} {
+		if cur := gjson.GetBytes(out, path); cur.Type == gjson.String && cur.Str != want {
+			if updated, err := sjson.SetBytes(out, path, want); err == nil {
+				out = updated
+			}
+		}
+	}
+	return out
 }
 
 func encodeGeminiPageToken(offset int) string {

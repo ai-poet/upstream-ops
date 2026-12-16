@@ -336,22 +336,42 @@ func TestE2E_DualEngineReasoningParity(t *testing.T) {
 			{"enabled budget 16384", `{"model":"gpt-5","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":16384},"messages":[{"role":"user","content":"hi"}]}`, "high"},
 			{"adaptive default", `{"model":"gpt-5","max_tokens":32000,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`, "high"},
 			{"output_config max -> xhigh", `{"model":"gpt-5","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`, "xhigh"},
-			{"disabled -> none", `{"model":"gpt-5","max_tokens":32000,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, "none"},
+			{"disabled -> omitted for openai compat", `{"model":"gpt-5","max_tokens":32000,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, ""},
+			{"client (none) suffix -> none", `{"model":"gpt-5(none)","max_tokens":32000,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, "none"},
+			{"client (none) suffix without thinking -> none", `{"model":"gpt-5(none)","max_tokens":32000,"messages":[{"role":"user","content":"hi"}]}`, "none"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				for _, engine := range []string{protocol.EngineLegacy, protocol.EngineRelayKit} {
 					mChat := sendAndCapture(t, engine, "openai_chat", "/v1/messages", tc.body, chatReply)
-					if mChat["reasoning_effort"] != tc.wantEffort {
+					if tc.wantEffort == "" {
+						if _, has := mChat["reasoning_effort"]; has {
+							t.Fatalf("%s chat: reasoning_effort=%v, want absent", engine, mChat["reasoning_effort"])
+						}
+					} else if mChat["reasoning_effort"] != tc.wantEffort {
 						t.Fatalf("%s chat: reasoning_effort=%v, want %q", engine, mChat["reasoning_effort"], tc.wantEffort)
 					}
 					mResp := sendAndCapture(t, engine, "openai_responses", "/v1/messages", tc.body, responsesReply)
 					r, _ := mResp["reasoning"].(map[string]any)
-					if r == nil || r["effort"] != tc.wantEffort {
+					if tc.wantEffort == "" {
+						if r != nil && r["effort"] != nil {
+							t.Fatalf("%s responses: reasoning=%v, want effort absent", engine, r)
+						}
+					} else if r == nil || r["effort"] != tc.wantEffort {
 						t.Fatalf("%s responses: reasoning=%v, want effort=%q", engine, r, tc.wantEffort)
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("same-protocol native anthropic disabled preserved", func(t *testing.T) {
+		m := sendAndCapture(t, protocol.EngineRelayKit, "anthropic", "/v1/messages",
+			`{"model":"claude-opus-4-6","max_tokens":4096,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			anthropicReply)
+		th, _ := m["thinking"].(map[string]any)
+		if th == nil || th["type"] != "disabled" {
+			t.Fatalf("native anthropic disabled must stay intact: thinking=%v", th)
 		}
 	})
 
@@ -410,13 +430,49 @@ func TestE2E_EffectiveReasoningBillingMultiplier(t *testing.T) {
 			wantMult:   0.9,
 		},
 		{
-			name:       "openai max maps to effective xhigh",
+			name:       "same-protocol openai max passthrough keeps max and uses max multiplier",
 			inPath:     "/v1/chat/completions",
 			upProto:    "openai_chat",
 			reqBody:    `{"model":"priced-eff","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`,
 			reply:      chatReply,
+			wantEffort: "max",
+			wantMult:   2.5,
+		},
+		{
+			name:       "suffix max on openai rewrites to xhigh and uses xhigh multiplier",
+			inPath:     "/v1/chat/completions",
+			upProto:    "openai_chat",
+			reqBody:    `{"model":"priced-eff(max)","messages":[{"role":"user","content":"hi"}]}`,
+			reply:      chatReply,
 			wantEffort: "xhigh",
 			wantMult:   2.0,
+		},
+		{
+			name:       "converted anthropic max to openai rewrites to xhigh and uses xhigh multiplier",
+			inPath:     "/v1/messages",
+			upProto:    "openai_chat",
+			reqBody:    `{"model":"priced-eff","max_tokens":32000,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`,
+			reply:      chatReply,
+			wantEffort: "xhigh",
+			wantMult:   2.0,
+		},
+		{
+			name:       "anthropic disabled passthrough logs none",
+			inPath:     "/v1/messages",
+			upProto:    "anthropic",
+			reqBody:    `{"model":"priced-eff","max_tokens":32000,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			reply:      anthropicReply,
+			wantEffort: "none",
+			wantMult:   0.8,
+		},
+		{
+			name:       "anthropic disabled to openai omitted -> empty effort mult 1",
+			inPath:     "/v1/messages",
+			upProto:    "openai_chat",
+			reqBody:    `{"model":"priced-eff","max_tokens":32000,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			reply:      chatReply,
+			wantEffort: "",
+			wantMult:   1.0,
 		},
 		{
 			name:       "anthropic budget 16384 maps to high",
@@ -478,7 +534,7 @@ func TestE2E_EffectiveReasoningBillingMultiplier(t *testing.T) {
 				BillingMode:                    "token",
 				InputPricePerToken:             1e-6,
 				OutputPricePerToken:            2e-6,
-				ReasoningEffortMultipliersJSON: `{"none":0.8,"minimal":0.9,"low":1.1,"high":1.5,"xhigh":2.0}`,
+				ReasoningEffortMultipliersJSON: `{"none":0.8,"minimal":0.9,"low":1.1,"high":1.5,"xhigh":2.0,"max":2.5}`,
 				Enabled:                        true,
 			}); err != nil {
 				t.Fatal(err)
@@ -499,6 +555,68 @@ func TestE2E_EffectiveReasoningBillingMultiplier(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("signature downgrade retry clears reasoning effort and billing multiplier", func(t *testing.T) {
+		var attempt int
+		up := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, b []byte) {
+			attempt++
+			w.Header().Set("Content-Type", "application/json")
+			if attempt == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":500}}`)
+		})
+		h := newE2E(t, nil, e2eRouteSpec{Upstream: up, Protocol: "anthropic"})
+		prices := storage.NewModelPriceOverrides(openGatewayTestDB(t))
+		if err := prices.Upsert(&storage.ModelPriceOverride{
+			ModelName:                      "claude-sonnet-4-5",
+			BillingMode:                    "token",
+			InputPricePerToken:             1e-6,
+			OutputPricePerToken:            2e-6,
+			ReasoningEffortMultipliersJSON: `{"high":1.5}`,
+			Enabled:                        true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.svc.Pricing = pricing.NewCatalog(prices)
+
+		reqBody := `{"model":"claude-sonnet-4-5","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":16384},"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"bad-sig"},{"type":"text","text":"prev"}]},{"role":"user","content":"next"}]}`
+		w := h.do(http.MethodPost, "/v1/messages", reqBody, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		calls := up.Calls()
+		if len(calls) != 2 {
+			t.Fatalf("calls=%d, want 2", len(calls))
+		}
+		var retryBody map[string]any
+		if err := json.Unmarshal(calls[1].Body, &retryBody); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasThinking := retryBody["thinking"]; hasThinking {
+			t.Fatalf("retry body must strip thinking: %v", retryBody["thinking"])
+		}
+		page, err := h.svc.Usage.List(storage.GatewayUsageQuery{Page: 1, PageSize: 10})
+		if err != nil || len(page.Items) != 2 {
+			t.Fatalf("usage items=%d err=%v", len(page.Items), err)
+		}
+		var retryLog storage.GatewayUsageLog
+		for _, it := range page.Items {
+			if it.Attempt == 2 {
+				retryLog = it.GatewayUsageLog
+			}
+		}
+		if !retryLog.Success || retryLog.ReasoningEffort != "" || math.Abs(retryLog.ReasoningEffortMultiplier-1.0) > 1e-9 {
+			t.Fatalf("retry log = success:%v effort:%q mult:%v, want success=true effort=\"\" mult=1",
+				retryLog.Success, retryLog.ReasoningEffort, retryLog.ReasoningEffortMultiplier)
+		}
+		wantBaseCost := 1000*1e-6 + 500*2e-6
+		if math.Abs(retryLog.TotalCost-wantBaseCost) > 1e-12 {
+			t.Fatalf("retry totalCost=%v, want unmultiplied %v", retryLog.TotalCost, wantBaseCost)
+		}
+	})
 }
 
 func TestMultiLayerMappingSuffixAndCountTokensAndMultipart(t *testing.T) {
@@ -575,6 +693,70 @@ func TestMultiLayerMappingSuffixAndCountTokensAndMultipart(t *testing.T) {
 		calls := up.Calls()
 		if len(calls) != 1 || calls[0].Path != "/v1beta/models/gemini-2.5-pro:countTokens" {
 			t.Fatalf("upstream calls = %+v", calls)
+		}
+		// 原请求体无 model / generateContentRequest 字段时不得凭空添加
+		var bareReq map[string]any
+		if err := json.Unmarshal(calls[0].Body, &bareReq); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasModel := bareReq["model"]; hasModel {
+			t.Fatalf("must not add model field to bare countTokens body: %s", calls[0].Body)
+		}
+		if _, hasGCR := bareReq["generateContentRequest"]; hasGCR {
+			t.Fatalf("must not add generateContentRequest to bare countTokens body: %s", calls[0].Body)
+		}
+
+		// 若 body 含 generateContentRequest.model，则按最终上游模型改写为 models/{upstreamModel}
+		w2 := h.do(http.MethodPost, "/v1beta/models/gemini-alias(low):countTokens",
+			`{"generateContentRequest":{"model":"models/gemini-alias(low)","contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`,
+			map[string]string{"x-goog-api-key": h.key})
+		if w2.Code != http.StatusOK {
+			t.Fatalf("w2 status=%d body=%s", w2.Code, w2.Body.String())
+		}
+		calls = up.Calls()
+		if len(calls) != 2 {
+			t.Fatalf("calls=%d, want 2", len(calls))
+		}
+		var gcrBody struct {
+			GenerateContentRequest struct {
+				Model string `json:"model"`
+			} `json:"generateContentRequest"`
+		}
+		if err := json.Unmarshal(calls[1].Body, &gcrBody); err != nil {
+			t.Fatal(err)
+		}
+		if gcrBody.GenerateContentRequest.Model != "models/gemini-2.5-pro" {
+			t.Fatalf("generateContentRequest.model = %q, want models/gemini-2.5-pro", gcrBody.GenerateContentRequest.Model)
+		}
+	})
+
+	t.Run("Anthropic count_tokens strips suffix and rewrites body model via route+group mapping", func(t *testing.T) {
+		up := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			if r.URL.Path != "/v1/messages/count_tokens" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":123}`)
+		})
+		h := newE2E(t, func(g *storage.GatewayGroup) {
+			g.ModelMappingJSON = `{"claude-mid":"claude-sonnet-4-5(16384)"}`
+		}, e2eRouteSpec{
+			Upstream: up,
+			Protocol: "anthropic",
+			Mapping:  `{"claude-alias":"claude-mid(high)"}`,
+		})
+		w := h.do(http.MethodPost, "/v1/messages/count_tokens",
+			`{"model":"claude-alias(low)","messages":[{"role":"user","content":"hello"}]}`, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"input_tokens":123`) {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		calls := up.Calls()
+		if len(calls) != 1 {
+			t.Fatalf("calls=%d, want 1", len(calls))
+		}
+		if got := ExtractModelFromBody(calls[0].Body); got != "claude-sonnet-4-5" {
+			t.Fatalf("upstream count_tokens model = %q, want claude-sonnet-4-5", got)
 		}
 	})
 

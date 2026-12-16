@@ -518,3 +518,41 @@ func TestEffectiveFirstTokenTimeout(t *testing.T) {
 		t.Fatalf("first of two with max=1 => configured, got %s", got)
 	}
 }
+
+func TestRedactSensitiveTextAndErrorPaths(t *testing.T) {
+	raw := "fail Authorization: Bearer jwt-123 and Bearer tok-456 with sk-abc1234 nap_xyz9876 https://u:p@host.test/v1?api_key=aaa&key=bbb&token=ccc x-goog-api-key: AIzaSySecret1234"
+	redacted := redactSensitiveText(raw)
+	for _, secret := range []string{"jwt-123", "tok-456", "sk-abc1234", "nap_xyz9876", "u:p@", "api_key=aaa", "key=bbb", "token=ccc", "AIzaSySecret1234"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q remained in %q", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "fail") || !strings.Contains(redacted, "host.test/v1") {
+		t.Fatalf("non-sensitive context lost: %q", redacted)
+	}
+
+	// buildUpstreamErrorInfo 对 HTTP 错误体与 URL 中的密钥脱敏
+	info := (&Runtime{core: &core{}}).buildUpstreamErrorInfo(
+		nil, 401, http.Header{},
+		[]byte(`{"error":{"message":"invalid key sk-live999 for https://usr:pwd@up.local/v1?key=secret"}}`),
+		"https://usr:pwd@up.local/v1?api_key=mykey", "POST",
+	)
+	for _, secret := range []string{"sk-live999", "usr:pwd@", "key=secret", "api_key=mykey"} {
+		if strings.Contains(info.Summary, secret) || strings.Contains(info.Detail, secret) || strings.Contains(info.UpstreamBody, secret) {
+			t.Fatalf("secret %q leaked into errorInfo: %+v", secret, info)
+		}
+	}
+
+	// writeError 对网关自身错误消息脱敏
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	writeError(c, protocolOpenAI, newGatewayError(http.StatusBadGateway, "api_error", `Post "https://u:pw@proxy.local/v1?token=sec": dial failed with Bearer tok123`))
+	body := w.Body.String()
+	for _, secret := range []string{"u:pw@", "token=sec", "tok123"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("secret %q leaked into writeError output: %q", secret, body)
+		}
+	}
+}

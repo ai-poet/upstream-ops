@@ -1385,9 +1385,11 @@ export function GatewayPage() {
       const still = items.filter((m) => !m.priced_now)
       const withRef = still.filter((m) => m.reference).length
       const head = res.sync
-        ? res.sync.changed
-          ? `已更新网关价目表（${res.sync.models} 个模型）`
-          : `网关价目表已是最新（${res.sync.models} 个模型）`
+        ? res.sync.litellm_error
+          ? `LiteLLM 价目表同步失败：${res.sync.litellm_error}`
+          : (res.sync.litellm_changed ?? res.sync.changed)
+            ? `已更新网关价目表（${res.sync.models} 个模型）`
+            : `网关价目表已是最新（${res.sync.models} 个模型）`
         : `网关价目表同步失败：${res.sync_error ?? "未知错误"}`
       const parts = [head]
       if (res.sync?.models_dev_error) {
@@ -1402,7 +1404,7 @@ export function GatewayPage() {
       if (still.length - withRef > 0) parts.push(`${still.length - withRef} 个模型参考表里也没有，需要手动设置`)
       if (res.reference_error) parts.push(`查参考价失败：${res.reference_error}`)
       const message = parts.join("；")
-      if (!res.sync || res.sync.models_dev_error || res.reference_error) toast.warning(message)
+      if (!res.sync || res.sync.litellm_error || res.sync.models_dev_error || res.reference_error) toast.warning(message)
       else toast.success(message)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "同步远程价目表失败")
