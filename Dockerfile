@@ -10,7 +10,9 @@
 #   或在 docker-compose 里写 context: .
 
 # ---------- Stage 1: 前端 ----------
-FROM node:20-alpine AS frontend-builder
+# 前端产物是纯静态资源，与目标架构无关。固定用构建机原生架构执行，
+# 避免 buildx 在 QEMU 模拟环境下重复跑 pnpm install / vite build。
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 WORKDIR /web
 
 # pnpm-workspace.yaml 用了 allowBuilds: 这种 pnpm 10.4+ 才支持的字段，
@@ -28,7 +30,10 @@ COPY frontend/ ./
 RUN pnpm build
 
 # ---------- Stage 2: 后端 ----------
-FROM golang:1.25-alpine AS go-builder
+# Go 原生支持交叉编译，同样无需 QEMU：在构建机原生架构上按 TARGETOS/TARGETARCH 编译目标平台二进制。
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH
 WORKDIR /src
 
 # 先 go.mod / go.sum 走缓存
@@ -42,7 +47,7 @@ COPY . ./
 RUN rm -rf ./web/dist
 COPY --from=frontend-builder /web/dist ./web/dist
 
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
         -trimpath \
         -ldflags="-s -w" \
         -o /out/upstream-ops \
