@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
 import {
   Activity,
+  FlaskConical,
   Github,
   Home,
   LogOut,
@@ -41,6 +42,7 @@ import { toast } from "sonner"
 const NAV_TABS = [
   { value: "/", label: "主页", icon: Home },
   { value: "/gateway", label: "请求网关", icon: Network },
+  { value: "/model-tests", label: "模型测试", icon: FlaskConical },
   { value: "/settings", label: "系统设置", icon: Settings },
 ] as const
 
@@ -63,7 +65,7 @@ function NavTabs({ className }: { className?: string }) {
     <Tabs value={activeNavTab(pathname)} onValueChange={(v) => navigate(v)} activationMode="manual">
       <TabsList aria-label="页面导航" className={cn("h-10 rounded-lg p-[3px]", className)}>
         {NAV_TABS.map(({ value, label, icon: Icon }) => (
-          <TabsTrigger key={value} value={value} className="h-full gap-1.5 px-3.5">
+          <TabsTrigger key={value} value={value} className="h-full gap-1.5 px-2 sm:px-3.5">
             <Icon className="size-4" />
             {label}
           </TabsTrigger>

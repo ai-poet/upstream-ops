@@ -557,6 +557,11 @@ export function GatewayProvidersPanel() {
                     <SelectItem value="x-api-key">仅 x-api-key</SelectItem>
                   </SelectContent>
                 </Select>
+                {form.upstream_protocol === "gemini" ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    Gemini 协议使用 x-goog-api-key；选“仅 Bearer”时改用 Authorization
+                  </p>
+                ) : null}
               </div>
               <div className="flex items-end gap-2 pb-1">
                 <Switch
