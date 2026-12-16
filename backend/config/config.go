@@ -25,6 +25,7 @@ type Config struct {
 	Upstream      UpstreamConfig      `mapstructure:"upstream" yaml:"upstream" json:"upstream"`
 	Gateway       GatewayConfig       `mapstructure:"gateway" yaml:"gateway" json:"gateway"`
 	Pricing       PricingConfig       `mapstructure:"pricing" yaml:"pricing" json:"pricing"`
+	ModelEval     ModelEvalConfig     `mapstructure:"modelEval" yaml:"modelEval" json:"modelEval"`
 	Log           LogConfig           `mapstructure:"log" yaml:"log" json:"log"`
 }
 
@@ -104,6 +105,8 @@ type RetentionConfig struct {
 	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
 	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
 	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	// ModelEvalRunsDays 模型测试运行记录（含结果）保留天数；未结束的运行不清理。
+	ModelEvalRunsDays int `mapstructure:"modelEvalRunsDays" yaml:"modelEvalRunsDays" json:"modelEvalRunsDays"`
 }
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
@@ -207,6 +210,21 @@ type PricingConfig struct {
 	ModelsDevURL string `mapstructure:"modelsDevURL" yaml:"modelsDevURL" json:"modelsDevURL"`
 	// ModelsDevIntervalHours models.dev 同步间隔（小时）。
 	ModelsDevIntervalHours int `mapstructure:"modelsDevIntervalHours" yaml:"modelsDevIntervalHours" json:"modelsDevIntervalHours"`
+}
+
+// ModelEvalConfig 模型测试库配置。
+type ModelEvalConfig struct {
+	Dubias DubiasConfig `mapstructure:"dubias" yaml:"dubias" json:"dubias"`
+}
+
+// DubiasConfig dubias 指纹参考数据。数据未找到单独许可，不随程序或镜像分发：
+// 由部署方放到 DataDir（unified_bank.json + shared_detector.bin），或开启 AutoDownload 首次使用时下载并校验哈希。
+type DubiasConfig struct {
+	DataDir      string   `mapstructure:"dataDir" yaml:"dataDir" json:"dataDir"`
+	AutoDownload bool     `mapstructure:"autoDownload" yaml:"autoDownload" json:"autoDownload"`
+	Sources      []string `mapstructure:"sources" yaml:"sources" json:"sources"`
+	// DetectorSHA256 可选：锁定 shared_detector.bin（解压后）的哈希。
+	DetectorSHA256 string `mapstructure:"detectorSHA256" yaml:"detectorSHA256" json:"detectorSHA256"`
 }
 
 const (
@@ -606,6 +624,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
 	v.SetDefault("scheduler.retention.notificationLogsDays", 90)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
+	v.SetDefault("scheduler.retention.modelEvalRunsDays", 90)
 
 	v.SetDefault("auth.enabled", false)
 	v.SetDefault("auth.username", "admin")
@@ -640,6 +659,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("pricing.hashCheckIntervalMinutes", 10)
 	v.SetDefault("pricing.modelsDevURL", DefaultModelsDevURL)
 	v.SetDefault("pricing.modelsDevIntervalHours", 6)
+	v.SetDefault("modelEval.dubias.dataDir", "./data/dubias")
+	v.SetDefault("modelEval.dubias.autoDownload", false)
 
 	v.SetDefault("gateway.tempPauseSeconds", DefaultGatewayTempPauseSeconds)
 	v.SetDefault("gateway.forwardTimeoutSeconds", DefaultGatewayForwardTimeoutSeconds)

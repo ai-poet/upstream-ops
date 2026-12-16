@@ -110,3 +110,69 @@ func TestRunRatesTriggersGatewayResort(t *testing.T) {
 		t.Fatalf("gateway resort calls = %d, want 1", gatewayResort.called)
 	}
 }
+
+func TestRunRetentionDeletesExpiredModelEvalRuns(t *testing.T) {
+	db := openTestDB(t)
+	modelEvals := storage.NewModelEvals(db)
+
+	oldTime := time.Now().AddDate(0, 0, -10)
+	finishedRun := &storage.ModelEvalRun{
+		Trigger:   storage.ModelEvalTriggerManual,
+		Status:    storage.ModelEvalRunSucceeded,
+		CreatedAt: oldTime,
+	}
+	activeRun := &storage.ModelEvalRun{
+		Trigger:   storage.ModelEvalTriggerManual,
+		Status:    storage.ModelEvalRunRunning,
+		CreatedAt: oldTime,
+	}
+	if err := modelEvals.CreateRun(finishedRun); err != nil {
+		t.Fatalf("create finished run: %v", err)
+	}
+	if err := modelEvals.CreateRun(activeRun); err != nil {
+		t.Fatalf("create active run: %v", err)
+	}
+	if err := modelEvals.CreateResult(&storage.ModelEvalResult{
+		RunID: finishedRun.ID, CaseKey: "k", Model: "m", Protocol: "chat", Status: storage.ModelEvalResultPass,
+	}); err != nil {
+		t.Fatalf("create result: %v", err)
+	}
+
+	s := New(
+		config.SchedulerConfig{
+			Retention: config.RetentionConfig{
+				ModelEvalRunsDays: 1,
+			},
+		},
+		&monitor.Service{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		config.ProxyConfig{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if !s.hasRetention() {
+		t.Fatal("hasRetention should be true when ModelEvalRunsDays > 0")
+	}
+	s.SetModelEvalRuns(modelEvals)
+	s.runRetention()
+
+	runs, total, err := modelEvals.ListRuns(storage.ModelEvalRunQuery{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if total != 1 || len(runs) != 1 || runs[0].ID != activeRun.ID {
+		t.Fatalf("expected only active run to remain, got total=%d runs=%+v", total, runs)
+	}
+	results, err := modelEvals.ListResults(finishedRun.ID)
+	if err != nil {
+		t.Fatalf("list results: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("expected expired run results deleted, got %d", len(results))
+	}
+}

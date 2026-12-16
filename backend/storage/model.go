@@ -283,6 +283,14 @@ const (
 	EventSubscriptionWeeklyLow  NotificationEvent = "subscription_weekly_remaining_low"
 	EventSubscriptionMonthlyLow NotificationEvent = "subscription_monthly_remaining_low"
 	EventSubscriptionExpiring   NotificationEvent = "subscription_expiring"
+	// 模型测试：序列失败 / 恢复、运行完成汇总（通知策略 always）、单次或每日预算触顶、
+	// 新的人工复核项（每次运行最多一条汇总）、指纹排名不在期望模型族内
+	EventModelEvalFailed              NotificationEvent = "model_eval_failed"
+	EventModelEvalRecovered           NotificationEvent = "model_eval_recovered"
+	EventModelEvalRunCompleted        NotificationEvent = "model_eval_run_completed"
+	EventModelEvalBudgetExceeded      NotificationEvent = "model_eval_budget_exceeded"
+	EventModelEvalReviewPending       NotificationEvent = "model_eval_review_pending"
+	EventModelEvalFingerprintMismatch NotificationEvent = "model_eval_fingerprint_mismatch"
 )
 
 // NotificationLog 通知发送记录。

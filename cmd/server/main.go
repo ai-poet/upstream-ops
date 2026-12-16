@@ -20,6 +20,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/gateway"
 	"github.com/bejix/upstream-ops/backend/logger"
 	"github.com/bejix/upstream-ops/backend/logincaptcha"
+	"github.com/bejix/upstream-ops/backend/modeleval"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
@@ -111,6 +112,7 @@ func main() {
 	gatewayProviders := storage.NewGatewayProviders(db)
 	gatewayUsage := storage.NewGatewayUsageLogs(db)
 	modelPrices := storage.NewModelPriceOverrides(db)
+	modelEvals := storage.NewModelEvals(db)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
@@ -141,7 +143,9 @@ func main() {
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
-		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, gatewaySvc.Admin, pcfg, log)
+		s := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, gatewaySvc.Admin, pcfg, log)
+		s.SetModelEvalRuns(modelEvals)
+		return s
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
@@ -173,6 +177,31 @@ func main() {
 		_ = router.SetTrustedProxies(cfg.Server.TrustedProxies)
 	}
 
+	// 模型测试库：进程内对 router 直接 ServeHTTP 走真实网关路由；调度器独立于 runtimeconfig，单独启停。
+	if err := modeleval.EnsureBuiltins(modelEvals, log); err != nil {
+		// 内置原文校验失败只影响内置用例（运行前会再次校验并拒绝），不阻止服务启动
+		log.Error("model eval builtin cases check failed", "err", err)
+	}
+	modelEvalRunner := modeleval.NewRunner(modeleval.RunnerDeps{
+		Store: modelEvals,
+		Keys:  gatewayKeys,
+		Invoker: &modeleval.Invoker{
+			Handler: router,
+			Usage:   gatewayUsage,
+		},
+		Pricer:   gatewaySvc.Pricing,
+		Notifier: dispatcher,
+		Log:      log,
+	})
+	modelEvalScheduler := modeleval.NewScheduler(modelEvals, modelEvalRunner, log)
+	// dubias 指纹参考数据：懒加载，首次运行指纹用例时读取目录或按需下载
+	modeleval.SetDubiasLoader(modeleval.NewDubiasLoader(modeleval.DubiasDataConfig{
+		Dir:            cfg.ModelEval.Dubias.DataDir,
+		AutoDownload:   cfg.ModelEval.Dubias.AutoDownload,
+		Sources:        cfg.ModelEval.Dubias.Sources,
+		DetectorSHA256: cfg.ModelEval.Dubias.DetectorSHA256,
+	}))
+
 	// 仅在嵌入了真实前端产物时挂载静态 handler。
 	// 本地 `go run` 跑出来的二进制 dist 是空占位，此时由 vite dev server 接管 :3010。
 	var frontendFS fs.FS
@@ -184,27 +213,29 @@ func main() {
 	}
 
 	api.Register(router, &api.Deps{
-		DB:            db,
-		Cipher:        cipher,
-		Runtime:       runtimeMgr,
-		Channels:      channels,
-		LoginCaptcha:  loginCaptchaSvc,
-		Sessions:      authSessions,
-		Captchas:      captchas,
-		Notifies:      notifies,
-		Announcements: announcements,
-		Rates:         rates,
-		MonLogs:       monLogs,
-		ChannelSvc:    channelSvc,
-		Monitor:       monitorSvc,
-		Dispatcher:    dispatcher,
-		Gateway:       gatewaySvc,
-		GatewayGroups: gatewayGroups,
-		GatewayKeys:   gatewayKeys,
-		GatewayUsage:  gatewayUsage,
-		ModelPrices:   modelPrices,
-		Log:           log,
-		Frontend:      frontendFS,
+		DB:              db,
+		Cipher:          cipher,
+		Runtime:         runtimeMgr,
+		Channels:        channels,
+		LoginCaptcha:    loginCaptchaSvc,
+		Sessions:        authSessions,
+		Captchas:        captchas,
+		Notifies:        notifies,
+		Announcements:   announcements,
+		Rates:           rates,
+		MonLogs:         monLogs,
+		ChannelSvc:      channelSvc,
+		Monitor:         monitorSvc,
+		Dispatcher:      dispatcher,
+		Gateway:         gatewaySvc,
+		GatewayGroups:   gatewayGroups,
+		GatewayKeys:     gatewayKeys,
+		GatewayUsage:    gatewayUsage,
+		ModelPrices:     modelPrices,
+		ModelEvals:      modelEvals,
+		ModelEvalRunner: modelEvalRunner,
+		Log:             log,
+		Frontend:        frontendFS,
 	})
 
 	srv := &http.Server{
@@ -220,6 +251,7 @@ func main() {
 		}
 	}()
 	log.Info("http server listening", "addr", srv.Addr)
+	modelEvalScheduler.Start()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -228,6 +260,8 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	modelEvalScheduler.Stop()
+	modelEvalRunner.Shutdown(5 * time.Second)
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("http shutdown error", "err", err)
 	}

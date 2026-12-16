@@ -20,6 +20,12 @@ func TestLoadAppliesUpstreamDefaults(t *testing.T) {
 	if !cfg.Pricing.Enabled || cfg.Pricing.RemoteURL != DefaultPricingRemoteURL {
 		t.Fatalf("pricing = %#v", cfg.Pricing)
 	}
+	if cfg.Scheduler.Retention.ModelEvalRunsDays != 90 {
+		t.Fatalf("modelEvalRunsDays = %d, want 90", cfg.Scheduler.Retention.ModelEvalRunsDays)
+	}
+	if cfg.ModelEval.Dubias.DataDir != "./data/dubias" || cfg.ModelEval.Dubias.AutoDownload {
+		t.Fatalf("modelEval.dubias = %#v", cfg.ModelEval.Dubias)
+	}
 }
 
 // 升级前保存的配置文件没有 balanceDepletionLeadMinutes，读取时应补上默认的 60 分钟，而不是按 0 关闭。
