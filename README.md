@@ -4,7 +4,7 @@
 
 > UpstreamOps is a centralized monitoring and operations dashboard for NewAPI and Sub2API upstream sites. It helps manage upstream accounts, balances, spending, model or group rates, rate changes, upstream API keys, recharge and redeem workflows, subscriptions, announcements, and notification alerts.
 
-It also includes an OpenAI / Claude / Responses compatible request gateway: create gateway API keys, bind monitored channels or direct providers, schedule by priority and rate, convert protocols, fail over on errors, and record per-request usage and cost estimates.
+It also includes an OpenAI / Claude / Responses / Gemini compatible request gateway: create gateway API keys, bind monitored channels or direct providers, schedule by priority and rate, convert protocols, fail over on errors, and record per-request usage and cost estimates.
 
 > This project is based on [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub). Thanks to [@worryzyy](https://github.com/worryzyy) for the original open-source work.
 
@@ -61,7 +61,7 @@ UpstreamOps focuses on these problems:
   - `POST /v1/chat/completions`, `POST /v1/completions`
   - `POST /v1/responses` (OpenAI Responses, including stream / subpaths / WebSocket; a plain `GET` without Upgrade returns 426)
   - `POST /v1/messages`, `POST /v1/messages/count_tokens` (Anthropic)
-  - Gemini native: `/v1beta/models/{model}:generateContent`, `:streamGenerateContent` (`alt=sse` or JSON array), `:countTokens`, `:embedContent`, `/v1beta/cachedContents`
+  - Gemini native: `GET /v1beta/models`, `GET /v1beta/models/:model`, `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (JSON array by default, SSE with `?alt=sse`), `:countTokens`, `:embedContent`, `/v1beta/cachedContents` (Antigravity prefix `/antigravity/v1beta/*` also supports models, generate, stream, and countTokens)
   - Passthrough-style: `/v1/embeddings`, `/v1/moderations`, `/v1/rerank`, `/v1/audio/*`, `/v1/images/*` (including async `/async` + `/v1/images/tasks/:id` and image batches), `/v1/videos*`, `/v1/tts`, `/v1/stt`, `/v1/custom-voices*`, `/v1/web_search`, `/v1/x_search`, Seedance `/api/v3/contents/generations/tasks` (model rewritten, including multipart form fields; query string forwarded)
   - Async task affinity: polling / download / cancel goes back to the route that created the task
   - Compatibility paths: unprefixed aliases of the above, Codex `/backend-api/codex/*`, Antigravity `/antigravity/*`; `POST /api/event_logging/batch` (Claude Code telemetry) is swallowed
@@ -73,14 +73,22 @@ UpstreamOps focuses on these problems:
 - Scheduling (same as new-api): routes are called from the highest priority number down; within a priority, by the converted source-group rate (raw / ×100 / ÷100 / custom) in the group sort direction; optional re-sort after rate scans.
 - Visual model mapping (A→B, `*` wildcard) and model list (pull from upstream with dedupe / custom / auto·manual·hybrid); preview, sync, and probe per route.
 - **Protocol conversion** (JSON and incremental SSE), handled by [new-api RelayKit](https://github.com/QuantumNous/new-api/tree/main/relaykit) by default:
-  - Any pair of OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini (Claude ↔ Gemini and Gemini ↔ Responses go through Chat)
+  - Any pair of OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini (Claude ↔ Gemini and Gemini ↔ Responses go through Chat); fixed duplicate text output when converting Responses streaming responses to Chat / Gemini
   - Tool calls (including Responses custom / namespaced tools), reasoning (effort ↔ thinking budget ↔ Gemini thinkingConfig, Claude max_tokens raised as needed), multimodal content, citations and usage (including 5m / 1h cache-write split)
+  - **Unified reasoning layer**: reasoning parameters across all four protocols are normalized into one intent and written back in the target format. Level ↔ budget table: `minimal 512 / low 1024 / medium 8192 / high 24576 / xhigh 32768 / max 128000` (`none 0`, `auto -1`)
+    - To Anthropic: writes `thinking.budget_tokens`, at least `1024` and below `max_tokens`; `reasoning_effort=none` or a `max_tokens` too small for `1024` leaves thinking off (fixes `reasoning_effort=none` turning thinking on when converting to Anthropic); custom `temperature` / `top_p` are dropped when thinking is enabled
+    - To OpenAI: `max` becomes `xhigh`; unknown levels are not sent. From Anthropic, `output_config.effort` is read first, then the `thinking.budget_tokens` range; `thinking.adaptive` without effort maps to `high`, and `thinking.disabled` does not send `none`
+    - To Gemini (selected by model family): `gemini-2.5` writes only `thinkingConfig.thinkingBudget`, clamped per series (`flash` up to `24576`, `flash-lite` `512–24576`, `pro` `128–32768`; `pro` cannot disable thinking so `none` becomes `128`); `gemini-3` and later write `thinkingLevel` (Flash supports `minimal / low / medium / high`, others only `low / high`, mapping `minimal` → `low`, `medium` → `high`, and `none` → lowest level); `auto` always writes `thinkingBudget=-1`; unversioned aliases (e.g. `gemini-flash-latest`) use a budget capped at `32768`; `2.0` and earlier models do not support thinking so `thinkingConfig` is stripped
+    - From Gemini: `thinkingLevel` is read first, then `thinkingBudget` (`-1` dynamic, `0` off); reasoning levels recorded in usage logs also read `thinkingConfig`
+  - **Model-name suffix**: `model(level)` or `model(budget)`, e.g. `gpt-5(high)`, `claude-sonnet-4-6(16384)`, `(none)` / `(0)` off, `(auto)` / `(-1)` dynamic. Stripped before route matching, model mapping, and pricing, overriding body reasoning parameters; a mapping target may carry its own suffix, which wins over the client's; unrecognized parentheses are kept as-is. Gemini URL model names support suffixes too (e.g. `/v1beta/models/gemini-2.5-flash(16384):generateContent`)
+  - **Gemini `/v1beta` notes**: native Gemini → Gemini passthrough preserves `thoughtSignature` and other native fields verbatim; EOF after a chunk with `finishReason` counts as normal completion, whereas disconnecting before `finishReason`, a 2xx empty stream, or a 200 JSON error body counts as a failure and can fail over before client commit; usage is parsed from `usageMetadata` where `promptTokenCount` (plus `toolUsePromptTokenCount`) deducts `cachedContentTokenCount` so cached tokens are billed once, while `thoughtsTokenCount` is counted into output and recorded separately as reasoning tokens
   - Default thinking levels of the source model are not forwarded to a different model family unless the client asked for reasoning
   - Responses requests carrying `tool_search` keep using the built-in tool bridge; `gateway.protocolEngine=legacy` in system settings falls back to the built-in converters (Gemini always uses RelayKit)
   - Image downloads needed for conversion are limited to public http(s) URLs (private / loopback / metadata addresses blocked), 20MB each
-  - Per-route `upstream_protocol`: `auto` / `openai` (Chat) / `openai_responses` / `anthropic` / `gemini`
+  - Per-route `upstream_protocol`: `auto` / `openai` (Chat) / `openai_responses` / `anthropic` / `gemini` (under `auto`, Claude models route to `anthropic`, and Gemini models on Gemini native inbound route to `gemini`)
 - **Failover** (modelled on new-api, without session stickiness):
   - Network errors, 429 and 5xx cool down and fail over; groups can enable “failover on 4xx” or list exact “retry status codes” (e.g. `429,500-599`)
+  - A 2xx stream with no SSE events (empty stream, or a 200 carrying a JSON error body) is treated as a failure without writing to the client, preserving up to 2 KB of upstream text and failing over to the next route; comment-only frames such as `:PING` do not count as the first token
   - Model not found / no available channel / 404 / unsupported endpoint: move to the next route without cooldown (regardless of the 4xx switch)
   - Context-length errors are returned directly instead of being retried elsewhere
   - `Retry-After` on 429 / 503 sets the cooldown (the longer of it and the group cooldown, capped at 10 minutes)
@@ -89,17 +97,25 @@ UpstreamOps focuses on these problems:
   - A route whose upstream protocol cannot carry the request (e.g. a stateful Responses request lowered to Chat) is skipped
 - Group-level retry count, max switches, and cooldown.
 - **First-token timeout** (optional): fail fast on the first byte when another route can still be tried.
-- **System prompt injection** (per group): ordered rules scoped to all keys or selected keys; injects into Chat `system`, Responses `instructions`, and Anthropic `system` (HTTP and Responses WebSocket).
+- **System prompt injection** (per group): ordered rules scoped to all keys or selected keys; injects into Chat `system`, Responses `instructions`, Anthropic `system`, and Gemini `systemInstruction` (HTTP and Responses WebSocket).
 - **`service_tier` policy** (per group): match `all` / `default` / `priority` / `flex` (and normalize `fast` → `priority`); actions include passthrough, filter, force `default` / `priority`, or block.
 - **Responses WebSocket**: upgrades `/v1/responses` when requested; only Responses-capable routes are eligible (protocol cannot change mid-session).
 - **Responses tools bridge**: when lowering Responses→Chat/Anthropic, preserves custom tools, namespaced tools, and `tool_search` round-trips.
-- **System prompt injection** also covers Gemini `systemInstruction`.
 - **Image / video billing input**: derives request count, size tier, and duration from image/video endpoints and Responses image-generation tool usage for cost estimates.
 - User-Agent modes: `passthrough` / `group` / `custom`; admin model pull and probe fall back to the default UA.
-- Usage logs aligned with sub2api fields (endpoint, protocol, tokens including cache buckets, cost, latency, first-token latency, success/error detail) with list, stats, model filters, and cleanup.
-- Pricing: built-in unit prices (overridable) and `actual_cost = base_cost × account_billing_rate` (via shared rate-conversion rules).
+- Usage logs aligned with sub2api fields (endpoint, protocol, tokens including cache buckets without double-deducting Anthropic cache hits from input tokens, cost and unit-price snapshot, latency, first-token latency, success/error detail) with list, stats, model filters, and cleanup.
+- Pricing: reference prices come from [models.dev](https://models.dev) (overridable on the Prices page) and `actual_cost = base_cost × account_billing_rate` (via shared rate-conversion rules).
 - Runtime knobs (hot-reloadable `gateway` section in system settings): forward timeout, models cache TTL, temp pause, batch concurrency, usage error truncation, and more.
 - Admin UI: Dock **Request Gateway** (`/gateway`); management APIs under `/api/gateway/*` (admin auth required).
+
+### Model Tests
+
+- The `Model Tests` page (`/model-tests`) runs test cases against models through the real gateway: requests go in-process to `/v1/*` routes using a chosen gateway key (skipping IP lists while enforcing status, quota, and group checks), so routing, model mapping, failover, billing, and usage logs match real client traffic. Test requests use `User-Agent` `UpstreamOps-ModelEval/<version>`.
+- A run expands **models × cases × protocols × reasoning efforts × repeats**. Protocols: OpenAI Chat, OpenAI Responses, Anthropic Messages. Efforts reuse the gateway's unified reasoning layer (`none` … `max` / `auto`; Anthropic converts to a `thinking` budget).
+- Each result records tokens, gateway and client-side duration / first-token time, TPS, cost, request id, upstream channel and model, attempts, requested effort, and the effort read back from the usage log (mismatches are flagged).
+- Built-in cases `candy.v1` (codex-candy-eval prompt, answer 21), `pelican.html.v1` (pelican-on-a-bicycle HTML, structure check followed by manual review), and `dubias.fingerprint.v1` (dubias model fingerprint) are read-only and verified by SHA-256 before every run; custom cases support regex, HTML, fingerprint, or manual-review judging.
+- HTML results are rendered in an isolated preview (`sandbox=""` iframe + CSP + server-side sanitizing; scripts, forms, navigation, and external resources never run). Pending results can be reviewed (pass / fail, optional 1–5 score, note); reviews update series state and trigger failure / recovery notifications according to policy.
+- Plans support 5-field cron with time zone, per-run cost cap, global daily budget, item caps, notification policies, 6 model-eval notification events, and auto-disable after consecutive failures.
 
 ### Upstream Channel Management
 
@@ -117,7 +133,7 @@ UpstreamOps focuses on these problems:
 - Supports custom tags and notes per channel; tags can be used directly as filters.
 - Channel cards show the login username; the channel list remembers the per-page size in the browser across reloads.
 - Supports a "only show groups with created keys" toggle: when enabled, channel cards, group dialogs, rate panels, and rate-change notifications only cover groups that already have API keys; gateway forwarding and notification settings still see all groups, and local rate snapshots always keep the full set.
-- Click a group on a channel card to expand its upstream models: for NewAPI, the group → model list, group ratio, and tiered pricing are parsed from the upstream `/api/pricing`; Sub2API has no group-to-model mapping and shows a notice instead.
+- Click a group on a channel card to expand its upstream models: for NewAPI, the group → model list, group ratio, and tiered pricing are parsed from the upstream `/api/pricing`; for Sub2API, the upstream Model Plaza (`/api/v1/model-plaza`, v0.1.168 and later) is used first, then Available Channels (`/api/v1/channels/available`), showing group → models, the group rate (your personal rate when set), and list prices (USD per million tokens, before the group rate). Both are opt-in Sub2API site settings; when neither is enabled a notice is shown.
 - Deleting a channel cleans related snapshots, rates, announcements, notification cooldowns, and notification logs.
 
 ### Balance and Spending Monitoring
@@ -245,6 +261,7 @@ The system settings page manages:
 - Rate sync cron.
 - Scheduler concurrency.
 - Monitor log, balance snapshot, notification log, and announcement retention.
+- Model test run retention.
 - Rate change notification merge policy.
 - Minimum rate change percentage for notifications.
 - Low-balance alert cooldown.
@@ -321,7 +338,7 @@ IMAGE_TAG=latest
 For production, pin a specific version:
 
 ```env
-IMAGE_TAG=v0.0.11
+IMAGE_TAG=v0.0.12
 ```
 
 ## MySQL Deployment
@@ -511,11 +528,14 @@ Token/cookie mode:
 }
 ```
 
-NewAPI token mode also supports the system access token (`user.access_token`, the 32 character token generated from the personal settings page). Use `access_token` instead of `cookie`. Cookie and access token are mutually exclusive, but `user_id` is always required:
+NewAPI token mode also supports access tokens. Use `access_token` instead of `cookie`. Cookie and access token are mutually exclusive, but `user_id` is always required:
+
+- Newer NewAPI (rc.41 and later): create a scoped `nap_` token under Security settings / Access tokens with `profile:read`, `api_key:read`, `api_key:write`, `api_key:reveal`, `usage:read`, `wallet:read`, `wallet:write`. A missing scope is reported by name on the channel.
+- Older NewAPI: the 32 character system access token (`user.access_token`) from the personal settings page. Newer builds retire these legacy tokens 30 days after the first upgrade; the channel then asks for a new token.
 
 ```json
 {
-  "access_token": "your-system-access-token",
+  "access_token": "nap_your-access-token",
   "user_id": "123"
 }
 ```
@@ -665,10 +685,16 @@ Notification channels can limit which upstreams, events, or rate groups they rec
 - `subscription_weekly_remaining_low`: weekly subscription remaining quota below threshold.
 - `subscription_monthly_remaining_low`: monthly subscription remaining quota below threshold.
 - `subscription_expiring`: subscription is about to expire.
+- `model_eval_failed`: a model test series started failing (or failed again under the `on_fail` policy), or a plan was auto-disabled after consecutive failures.
+- `model_eval_recovered`: a failing model test series passed again.
+- `model_eval_run_completed`: a model test plan run finished (only with the `always` policy).
+- `model_eval_budget_exceeded`: a model test run hit its cost cap or the daily budget, or a scheduled run was not started because the estimate exceeded the limit.
+- `model_eval_review_pending`: a model test run finished with new results awaiting manual review (at most one summary per run).
+- `model_eval_fingerprint_mismatch`: a dubias fingerprint ranking is outside the plan's expected model families.
 
 ## Request Gateway Guide
 
-The request gateway aggregates multiple upstreams (monitored NewAPI/Sub2API channels, or direct Providers maintained inside the gateway) into a unified OpenAI / Anthropic / Responses–compatible entry. Clients hold a single **gateway key**; real upstream secrets, billing multipliers, protocol conversion, and failover are handled server-side.
+The request gateway aggregates multiple upstreams (monitored NewAPI/Sub2API channels, or direct Providers maintained inside the gateway) into a unified OpenAI / Anthropic / Responses / Gemini–compatible entry. Clients hold a single **gateway key**; real upstream secrets, billing multipliers, protocol conversion, and failover are handled server-side.
 
 ### Concepts
 
@@ -709,6 +735,8 @@ or:
 x-api-key: sk-...
 ```
 
+Gemini `/v1beta/*` (and `/antigravity/v1beta/*`) additionally accepts `x-goog-api-key: sk-...` (the Gemini SDK default) and `?key=sk-...`. The query parameter is only accepted under Gemini native paths.
+
 Rules:
 
 - Key must be **active**; its group must be **active**.
@@ -723,10 +751,11 @@ These paths are registered by the gateway and use a **gateway key** (separate fr
 | Category | Paths |
 |----------|--------|
 | Discovery | `GET /v1` (also `GET /` when SPA is off) returns endpoint list |
-| Models | `GET /v1/models`; Codex `GET /backend-api/codex/models`; Gemini `GET /v1beta/models` |
+| Models | `GET /v1/models`, `GET /v1/models/:model`; Codex `GET /backend-api/codex/models`; Gemini `GET /v1beta/models`, `GET /v1beta/models/:model` |
 | Chat | `POST /v1/chat/completions`, `POST /v1/completions`; alias `POST /chat/completions` |
 | Responses | `POST /v1/responses`, `POST /v1/responses/*`; aliases `/responses`, `/backend-api/codex/responses` |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens`; Antigravity prefix same as Messages |
+| Gemini | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent`, `/v1beta/cachedContents`; `/antigravity/v1beta` for models/generate/stream/countTokens |
 | Passthrough | embeddings / images / videos / alpha, etc.: rewrite model then forward upstream path (no chat↔messages conversion) |
 | Usage | `GET /v1/usage` (gateway key) |
 
@@ -756,14 +785,20 @@ Client → auth (key / IP / quota) → read body → take model
 | Anthropic | Anthropic | Same shape |
 | Anthropic | Chat / Responses | Cross-convert |
 | Responses | Chat / Anthropic / Responses | Cross-convert or same shape |
+| Gemini | Chat / Anthropic / Responses | Cross-convert via RelayKit (Claude / Responses through Chat, including streaming) |
+| Gemini | Gemini | Native passthrough, preserving `thoughtSignature` and other native fields; only the upstream model path changes |
+| Chat / Anthropic / Responses | Gemini | Cross-convert via RelayKit (including streaming) |
 | embeddings etc. | any | No chat/messages semantics; model rewrite only |
 
 Route field `upstream_protocol`:
 
-- `auto`: Claude-like model names → Anthropic; otherwise follow inbound (Chat inbound does **not** silently upgrade to Responses)
+- `auto`: Claude-like model names → Anthropic; Gemini native inbound with Gemini-like model names → Gemini, with other models → Chat; otherwise follow inbound (Chat inbound does **not** silently upgrade to Responses)
 - `openai` / `openai_chat`: upstream Chat Completions
 - `openai_responses`: upstream Responses
 - `anthropic`: upstream Messages
+- `gemini`: force upstream Gemini generateContent
+
+Note: When converting Responses streaming responses to Chat / Gemini, text already emitted via `output_text.delta` is no longer duplicated from the terminal `response.completed` payload; `reasoning_effort=none` converted to Anthropic no longer turns thinking on.
 
 ### Scheduling and billing ratio
 
@@ -776,6 +811,16 @@ Route field `upstream_protocol`:
   4. else conversion default
 - When the group enables reorder-after-ratio-scan, ratio scan rewrites route order and billing-ratio snapshots for related groups.
 - Cost: `base_cost` from model unit price × token buckets; `actual_cost = base_cost × account billing ratio` (multiplied once).
+- Unit price resolution order (highest first):
+  1. Overrides on the Prices page (DB `model_price_overrides`).
+  2. models.dev reference prices, first-party providers only (`openai`, `anthropic`, `google`, `xai`, `deepseek`, `mistral`, `moonshotai`, `zhipuai`, `minimax`, `alibaba`); a model listed by several providers uses its own vendor, never a reseller price.
+  3. The LiteLLM price table (`pricing.remoteURL`) fills fields models.dev lacks (priority prices, 1h cache writes, etc.) and is used as-is for image / per-request billed models.
+  4. A few hardcoded family fallbacks (e.g. `gpt-6`, `grok-build-0.1`, the `deepseek-chat` family).
+- models.dev is synced every `pricing.modelsDevIntervalHours` (default 6) with an ETag conditional request (304 when unchanged). The trimmed result is saved to `pricing.dataDir/models_dev_prices.json`; offline, the local cache and then the snapshot built into the image are used.
+- Model names are matched as given, then without the org prefix, without date / `-latest` / `-thinking` / `-v1:0` suffixes, and with `4-5` ↔ `4.5` swapped.
+- Long context: models.dev context tiers are absolute prices; once the input context (input + cache reads/writes) exceeds a threshold, the whole request uses that tier.
+- Reasoning tokens are priced separately when their price differs from output. Overrides can set whole-request multipliers per reasoning effort (e.g. `{"high":1.2}`; unlisted efforts are 1×).
+- Cache writes: Anthropic 5m / 1h and OpenAI 30m / 12h (`cache_write_tokens_details`) are priced separately; without a dedicated price they use the normal cache-write price.
 
 ### Failover and first-token timeout
 
@@ -784,6 +829,7 @@ Route field `upstream_protocol`:
 - Group: `retry_count`, `failover_max`, `cooldown_seconds`.
 - **First-token timeout**: enabled only when another route can still be tried; the last candidate turns first-token cut-off off so a pointless timeout is avoided.
 - Once valid SSE has been committed to the client, the gateway generally does not switch routes (avoids half-stream dual responses).
+- A 2xx stream with no SSE event (empty stream, or a 200 carrying a JSON error body) is a failure: nothing is sent to the client, up to 2 KB of the upstream text is kept in the error detail, and the next route is tried. Comment-only frames such as `:PING` do not count as the first token.
 
 ### Model list modes
 
@@ -824,8 +870,8 @@ A group may mix both route types; scheduling and failover rules are the same.
 Each forward attempt (success or failure) tries to write a usage row, field style aligned with sub2api for reconciliation:
 
 - Correlation: gateway request id, group, key, route, endpoint, inbound/upstream protocol
-- Tokens: prompt / completion / total, plus cache read/write buckets when the upstream reports them
-- Cost: `base_cost` (unit price × tokens), `actual_cost` (× account billing ratio once)
+- Tokens: prompt / completion / total, plus cache read/write buckets when the upstream reports them; Anthropic `input_tokens` already excludes cached tokens so cache hits are not double-deducted; Gemini parses `usageMetadata` by deducting `cachedContentTokenCount` (billing cache once) and adding `thoughtsTokenCount` to output while recording reasoning tokens separately
+- Cost: `base_cost` (unit price × tokens), `actual_cost` (× account billing ratio once), plus the price source, effective input / output / cache read / cache write unit-price snapshot, and reasoning effort multiplier
 - Latency: total latency, first-token latency (streaming)
 - Outcome: success / failure; failures store truncated upstream error summary and redacted headers
 
@@ -842,7 +888,7 @@ Besides standard `/v1/*`, aliases and multi-product paths help point existing cl
 | `/chat/completions`, `/embeddings` | Same as corresponding `/v1/...` Chat family |
 | `/responses`, `/backend-api/codex/responses` | Responses |
 | `/backend-api/codex/models` | Model list |
-| `/v1beta/models` (Gemini-style) | Model list compatibility |
+| `/v1beta/models/*`, `/antigravity/v1beta/models/*` | Native Gemini API: model list, generate, stream, count tokens (`/v1beta` also supports `embedContent`, `cachedContents`) |
 | `/antigravity/v1/messages`, `/antigravity/v1/models` | Anthropic Messages / models |
 
 Canonical list: `GET /v1` discovery payload at runtime.
@@ -960,7 +1006,7 @@ Gateway code lives under `backend/gateway`:
 - `Service`: composition root and public API delegates
 - `AdminService`: groups / keys / routes / direct providers / model sync
 - `Runtime`: auth, forward, streaming, usage recording
-- `protocol`: Chat / Messages / Responses conversion (including SSE state machines)
+- `protocol`: Chat / Messages / Responses / Gemini conversion (including unified reasoning layer, RelayKit, and SSE state machines)
 - Runtime defaults: `GatewayConfig` / `gateway.*` in `backend/config`
 
 ### FAQ
@@ -971,6 +1017,104 @@ Gateway code lives under `backend/gateway`:
 - **Cost is 0 or wrong**: built-in prices may not cover the model; override on the Prices page; check account billing ratio vs source group.
 - **Stream cut off then retry**: once SSE is committed, routes are not switched; client disconnect vs upstream error are recorded separately in usage.
 - **Ensure keys failed**: monitor routes need ChannelAPI and a valid channel login; direct Providers do not use ensure.
+
+## Model Tests Guide
+
+### Concepts
+
+- **Case**: a prompt plus a judge. `regex` matches only the final answer text (reasoning is excluded) using Go RE2 syntax, which has no lookaround; use forms such as `(^|\D)21(\D|$)`. `manual` stores the output as `pending_review`. The prompt is stored byte-for-byte with its SHA-256, and the case version increases whenever the prompt or judge settings change.
+- **Built-in case `candy.v1`**: the `CODEX_PROMPT` from [codex-candy-eval](https://github.com/haowang02/codex-candy-eval) (commit `55905f38b5e20ef73eae6796f4eda7857fe26dbc`), with the original pattern `(?<!\d)21(?!\d)` rewritten as `(^|\D)21(\D|$)`. Like the original script, it matches the raw answer text, so an answer such as "not 21 but 29" also passes. Built-in cases can only be enabled, disabled, or cloned. If the stored prompt differs from the code, it is restored on startup, and any mismatch at run time rejects the run.
+- **Built-in case `pelican.html.v1`**: asks for a complete animated HTML page of a pelican riding a bicycle through a quiet city at sunrise. The `html` judge reads only the final answer (reasoning is excluded): surrounding whitespace is trimmed, and an answer wrapped in a Markdown code fence is unwrapped with a warning (not a failure). It needs `<html` or `<!doctype html`, `</html>`, and one of `<svg`, `<style`, or `style=`. Otherwise the result fails; if it passes, the result is `pending_review`.
+- **Built-in case `dubias.fingerprint.v1`**: each run uses the [dubias](https://github.com/Ikaleio/dubias) Go SDK to generate 3 random challenges (each asks for 292–332 integers from 1 to 355), sends them through the real gateway (with the plan's protocol and effort), and ranks the replies inside the reference bank with the SDK's `Analyze`, giving Top-K candidates and confidence. A plan can set expected model families (for example `claude-sonnet-4`, `gpt-5`; matched against the model id or family, exactly or as a prefix followed by a separator) and Top-K (`0` = Top-1 only). If none of the top K matches, the result fails and `model_eval_fingerprint_mismatch` is sent; without expectations the result is only recorded (status `info`, not counted in pass rates). Replies that cannot be scored (too few numbers, not model-like) and missing reference data are errors, never silent passes. **The result is only a ranking within the reference bank and is not evidence.** Tokenizer probing exists only in the TypeScript implementation and is not included.
+- **Plan**: gateway key (which determines the group), models, cases, protocols, efforts, repeats, concurrency (default 2, max 16), per-item timeout (default 300 s), optional cron, and limits. A run without a plan (ad-hoc run) is not saved as a plan and sends no notifications.
+- **Series**: plan × model × case × protocol × effort. Repeats inside one run are merged: any failure or error marks the series as failed.
+
+### HTML preview and manual review
+
+- The preview endpoint returns a wrapper page. The model HTML is sanitized on the server first (removing `<script>`, `on*` attributes, `<meta http-equiv>` including refresh redirects, `<base>`, `<link>`, `<iframe>` / `<object>` / `<embed>`, `href` / `target` on `<a>`, form targets, and every resource URL except in-page anchors and image / font `data:` URLs), a meta CSP is injected at the start of `<head>`, and content over 256 KB is truncated with a notice. The result is placed only in the `srcdoc` of an iframe with `sandbox=""` (no `allow-*`). Response headers: `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'` and `X-Content-Type-Options: nosniff`. The UI fetches the wrapper with the admin token and shows it in another `sandbox=""` iframe, so model output is never rendered in the admin page's origin. Inline CSS and SVG animations still play.
+- Pending results can be reviewed from the run detail, the result detail, or the `Pending review` tab (filter by plan / run / model / case): pass or fail, an optional 1–5 score, and a note, with the reviewer (auth subject) and time recorded. The result becomes pass / fail and the run counters are recomputed; if the run is the latest run of that series, the series state is updated and `model_eval_failed` / `model_eval_recovered` follow the notification policy. Reviewing an older run changes only the result and run counters. Undoing a review returns the result to pending.
+- The overview shows the total pending count; pass rates in cells exclude pending and `info` results.
+
+### Cost control
+
+- Before starting, the cost is estimated from the gateway pricing catalog (including price overrides). Each combination uses the token usage of its latest earlier result; without history, input is estimated from the prompt length and output from the case's max output tokens.
+- If the estimate exceeds the per-run cap, or today's spend plus the estimate exceeds the global daily budget (default $10, `0` = unlimited), the run is rejected (HTTP 422 with the estimate).
+- While running, actual costs are summed; once the cap or remaining daily budget is reached, remaining items become `skipped` and the run ends as `budget_exceeded`.
+- A run may contain at most 50 combinations by default (global setting, a plan can override, hard cap 500).
+- High-effort reasoning (`high` / `xhigh` / `max` / `auto`) shows a cost warning in the UI.
+
+### Scheduling
+
+- The model test scheduler runs independently of the main scheduler and scans due plans every 30 seconds. A plan is claimed with a conditional `UPDATE` on `next_run_at`, so only one instance runs it in multi-instance MySQL deployments.
+- Cron uses 5 standard fields plus an IANA time zone (empty = server time zone). The minimum interval is 15 minutes.
+- The next time is always computed from now, so missed slots during downtime run at most once after restart. If the previous run of the plan is still active, that slot is skipped.
+- Runs on another instance are cancelled through a flag read on the next heartbeat (every 15 s). Runs whose heartbeat stops for 2 minutes are marked failed.
+- A scheduled run rejected by the per-run cap disables the plan. A run rejected by the daily budget does not disable the plan, and its notification is sent at most once per day. Both cases leave a run record with the reason.
+- With a consecutive failure limit set, a plan is disabled after that many consecutive runs with no passing item. Re-enabling it resets the counter.
+
+### Notifications
+
+Subscribe to the `Model Tests` event group in a notification channel. Notification policies:
+
+- `on_change` (default): notify on the first failure of a series and on recovery; continued failures are not repeated.
+- `on_fail`: notify on every failure and on recovery.
+- `always`: like `on_change`, plus a `model_eval_run_completed` summary for every run.
+- `never`: only record series state.
+
+Two more events are deduplicated by series state and are not sent under `never`:
+
+- `model_eval_review_pending`: a run finished with new pending reviews; at most one summary per run. A series that was already notified and still has unreviewed results is not repeated; it is counted again once all its pending results are reviewed.
+- `model_eval_fingerprint_mismatch`: the fingerprint ranking is outside the expected families. Under `on_change` / `always` it is sent when a series changes from match to mismatch (or mismatches first); under `on_fail` on every mismatch. Series of the same model in one run are merged.
+
+Messages use `ChannelID=0`, the model name as `ModelName`, and include `run_id` / `plan_id` in `Extra`. Failures of the same model in one run are merged into one message.
+
+### Management APIs (admin auth required)
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/model-evals/options` | Efforts, protocols, judges, notification policies, gateway keys with group models |
+| `GET` | `/api/model-evals/summary` | Model × case matrix (`days`, `plan_id`, `gateway_key_id`, `effort`) |
+| `GET` / `PUT` | `/api/model-evals/settings` | Daily budget and per-run item cap |
+| `GET` / `POST` | `/api/model-evals/cases` | List / create custom cases |
+| `GET` / `PUT` / `DELETE` | `/api/model-evals/cases/:id` | Get / update / delete a custom case (cases used by plans cannot be deleted) |
+| `PUT` | `/api/model-evals/cases/:id/enabled` | Enable or disable a case |
+| `POST` | `/api/model-evals/cases/:id/clone` | Clone a case (including built-in ones) |
+| `GET` / `POST` | `/api/model-evals/plans` | List / create plans |
+| `GET` / `PUT` / `DELETE` | `/api/model-evals/plans/:id` | Get / update / delete a plan |
+| `PUT` | `/api/model-evals/plans/:id/enabled` | Enable or disable the schedule |
+| `POST` | `/api/model-evals/plans/:id/run` | Run a plan now (409 if a run is active) |
+| `GET` | `/api/model-evals/plans/:id/estimate` | Estimate a plan |
+| `POST` | `/api/model-evals/estimate` | Estimate an ad-hoc spec |
+| `POST` | `/api/model-evals/runs` | Start an ad-hoc run |
+| `GET` | `/api/model-evals/runs` | List runs (`plan_id`, `status`, `page`, `page_size`) |
+| `GET` | `/api/model-evals/runs/:id` | Run detail |
+| `POST` | `/api/model-evals/runs/:id/cancel` | Cancel a run; remaining items become `skipped` |
+| `GET` | `/api/model-evals/runs/:id/results` | Results without large text fields |
+| `GET` | `/api/model-evals/runs/:id/events` | SSE progress: `data:` frames with `type` (`progress` / `done`), `run`, and new `results` |
+| `GET` | `/api/model-evals/results/:id` | Full result including answer, reasoning, and raw output |
+| `GET` | `/api/model-evals/results/:id/preview` | Isolated HTML preview wrapper (`text/html` with CSP and `nosniff` headers) |
+| `POST` / `DELETE` | `/api/model-evals/results/:id/review` | Submit a review (`{passed, score?, note?}`) / undo it |
+| `GET` | `/api/model-evals/reviews/pending` | Pending reviews (`plan_id`, `run_id`, `model`, `case_key`, `limit`, `offset`) |
+| `GET` | `/api/model-evals/fingerprint/data` | dubias reference data status, source, and license notes (never downloads) |
+
+Run records and results are kept for `scheduler.retention.modelEvalRunsDays` days (default 90, `0` disables cleanup).
+
+### dubias fingerprint reference data
+
+- Code: `backend/modeleval/dubias/` vendors the dubias Go SDK unchanged (commit `6140828b5d2831af20851305f1dbd5758d2b041a`, MIT, Copyright (c) 2026 xqy2006; see `LICENSE` and `SOURCE.md` in that directory). Challenge generation, number parsing, and scoring are not rewritten.
+- Data: scoring needs the reference bank (`unified_bank.json` and `shared_detector.bin`; the upstream `data/` is about 49 MB) from the dubias project. No separate license for this data was found upstream, so it is **not shipped in the binary or the Docker image**.
+- Configuration:
+
+```yaml
+modelEval:
+  dubias:
+    dataDir: ./data/dubias        # holds unified_bank.json and shared_detector.bin
+    autoDownload: false           # true: download on first use when the directory is empty
+    sources: []                   # download sources; empty = https://lm.ikale.io/data/ and its jsDelivr mirror
+    detectorSHA256: ""            # optional: pin the SHA-256 of shared_detector.bin (decompressed)
+```
+
+- On-demand download reads `bundle.json` and its zstd chunks, verifies the decompressed SHA-256 listed in `bundle.json` (and `detectorSHA256` when set), and writes the files atomically only after verification. Missing data, disabled download, or a failed check makes the fingerprint case an error with the reason.
 
 ## APIs and Operations
 
@@ -1082,6 +1226,7 @@ Default schedules:
 - Subscription usage check: runs with balance sync.
 - Captcha balance refresh: scheduled and manual refresh are supported.
 - History cleanup: daily.
+- Model test plans: scanned every 30 seconds by a separate scheduler (see Model Tests Guide).
 
 Default retention:
 
@@ -1089,6 +1234,7 @@ Default retention:
 - Balance snapshots: 90 days.
 - Notification logs: 90 days.
 - Upstream announcements: controlled by announcement retention days. `0` disables cleanup.
+- Model test runs and results: 90 days (`modelEvalRunsDays`). Unfinished runs are not cleaned.
 - Rate change logs are not cleaned by default.
 
 ## Data Security
