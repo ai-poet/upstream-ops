@@ -17,10 +17,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	lmfpd "github.com/bejix/upstream-ops/backend/modeleval/dubias"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -444,4 +447,152 @@ func TestDubiasLoader_DownloadVerifiesHash(t *testing.T) {
 	if !strings.Contains(st, bad.URL) {
 		t.Fatalf("error should name the source: %s", st)
 	}
+}
+
+func makeBundleJSON(parts []string, sha string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"schema":          "lmfpd-data-v1",
+		"detector_schema": "shared-detector-v2",
+		"files": map[string]any{
+			dubiasDetectorFile: map[string]any{
+				"parts":  parts,
+				"sha256": sha,
+			},
+		},
+	})
+	return b
+}
+
+func TestDubiasLoader_DownloadLimitsAndInvalidPart(t *testing.T) {
+	dummySHA := strings.Repeat("a", 64)
+
+	t.Run("too many parts rejected before chunk fetch", func(t *testing.T) {
+		var chunkHits int32
+		bundle := makeBundleJSON([]string{"p0", "p1", "p2", "p3"}, dummySHA)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/data/bundle.json" {
+				_, _ = w.Write(bundle)
+				return
+			}
+			atomic.AddInt32(&chunkHits, 1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		l := NewDubiasLoader(DubiasDataConfig{Dir: filepath.Join(t.TempDir(), "d"), AutoDownload: true, Sources: []string{srv.URL + "/data/"}})
+		l.maxParts = 3
+		_, err := l.Detector(context.Background())
+		if !errors.Is(err, ErrDubiasDataMissing) || !strings.Contains(err.Error(), "分片数量") {
+			t.Fatalf("err = %v", err)
+		}
+		if atomic.LoadInt32(&chunkHits) != 0 {
+			t.Fatalf("should reject before downloading chunks, hits=%d", chunkHits)
+		}
+	})
+
+	t.Run("invalid part names rejected", func(t *testing.T) {
+		for _, badPart := range []string{"../evil.zst", "sub/a.zst", `a\b.zst`, ""} {
+			bundle := makeBundleJSON([]string{badPart}, dummySHA)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/data/bundle.json" {
+					_, _ = w.Write(bundle)
+					return
+				}
+				t.Errorf("unexpected chunk request for bad part %q: %s", badPart, r.URL.Path)
+				http.NotFound(w, r)
+			}))
+			l := NewDubiasLoader(DubiasDataConfig{Dir: filepath.Join(t.TempDir(), "d"), AutoDownload: true, Sources: []string{srv.URL + "/data/"}})
+			_, err := l.Detector(context.Background())
+			srv.Close()
+			if !errors.Is(err, ErrDubiasDataMissing) || !strings.Contains(err.Error(), "非法分片名") {
+				t.Fatalf("part %q: err = %v", badPart, err)
+			}
+		}
+	})
+
+	t.Run("cumulative compressed size across parts capped", func(t *testing.T) {
+		bundle := makeBundleJSON([]string{"p0.zst", "p1.zst", "p2.zst"}, dummySHA)
+		chunk := bytes.Repeat([]byte("z"), 200)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/data/bundle.json" {
+				_, _ = w.Write(bundle)
+				return
+			}
+			_, _ = w.Write(chunk)
+		}))
+		defer srv.Close()
+
+		l := NewDubiasLoader(DubiasDataConfig{Dir: filepath.Join(t.TempDir(), "d"), AutoDownload: true, Sources: []string{srv.URL + "/data/"}})
+		l.maxDownload = 512 // 单块 200B 合法，但 3 块合计 600B 超过上限 512B
+		_, err := l.Detector(context.Background())
+		if !errors.Is(err, ErrDubiasDataMissing) || !strings.Contains(err.Error(), "超过") {
+			t.Fatalf("cumulative limit err = %v", err)
+		}
+	})
+
+	t.Run("decompressed output exceeding limit rejected", func(t *testing.T) {
+		rawBig := bytes.Repeat([]byte{0x42}, 4096)
+		sum := sha256.Sum256(rawBig)
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compressed := enc.EncodeAll(rawBig, nil)
+		_ = enc.Close()
+		if len(compressed) >= 512 {
+			t.Fatalf("expected small compressed payload, got %d", len(compressed))
+		}
+		bundle := makeBundleJSON([]string{"bomb.zst"}, hex.EncodeToString(sum[:]))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/data/bundle.json" {
+				_, _ = w.Write(bundle)
+				return
+			}
+			_, _ = w.Write(compressed)
+		}))
+		defer srv.Close()
+
+		l := NewDubiasLoader(DubiasDataConfig{Dir: filepath.Join(t.TempDir(), "d"), AutoDownload: true, Sources: []string{srv.URL + "/data/"}})
+		l.maxDownload = 1024 // 压缩体远小于 1024B，解压后 4096B 超限
+		_, err = l.Detector(context.Background())
+		if !errors.Is(err, ErrDubiasDataMissing) || !strings.Contains(err.Error(), "解压后超过上限") {
+			t.Fatalf("decompress limit err = %v", err)
+		}
+	})
+}
+
+func TestDubiasLoader_ConcurrentHotReloadAndStatus(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	writeDubiasFixture(t, dir1)
+	writeDubiasFixture(t, dir2)
+	defer SetDubiasLoader(nil)
+
+	UpdateDubiasConfig(config.ModelEvalConfig{Dubias: config.DubiasConfig{DataDir: dir1}})
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 20 {
+				dir := dir1
+				if (idx+j)%2 == 1 {
+					dir = dir2
+				}
+				UpdateDubiasConfig(config.ModelEvalConfig{
+					Dubias: config.DubiasConfig{DataDir: dir, Sources: []string{"https://example.invalid/data/"}},
+				})
+				st := DubiasStatus()
+				if !st.Configured || !st.Present {
+					t.Errorf("unexpected status: %+v", st)
+				}
+				if l := currentDubiasLoader(); l != nil {
+					if _, err := l.Detector(context.Background()); err != nil {
+						t.Errorf("Detector failed during reload: %v", err)
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

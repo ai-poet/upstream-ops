@@ -3,11 +3,17 @@ package modeleval
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/gateway"
+	"github.com/bejix/upstream-ops/backend/gateway/pricing"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -356,4 +362,329 @@ func TestScheduler_FailsStaleRuns(t *testing.T) {
 	if got.Status != storage.ModelEvalRunFailed || got.FinishedAt == nil {
 		t.Fatalf("stale run = %+v", got)
 	}
+}
+
+func TestRunner_ConcurrentStartPlanOnlyOneSucceeds(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.customCase(t, "busy-plan", 10, false)
+	env.upstream.mu.Lock()
+	env.upstream.delay = 250 * time.Millisecond
+	env.upstream.mu.Unlock()
+	p := env.plan(t, PlanInput{Name: "p", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyNever})
+
+	const workers = 6
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var okCount, busyCount, otherErr int32
+	for i := range workers {
+		wg.Add(1)
+		trigger := storage.ModelEvalTriggerManual
+		if i%2 == 1 {
+			trigger = storage.ModelEvalTriggerSchedule
+		}
+		go func(tr string) {
+			defer wg.Done()
+			<-start
+			_, err := env.runner.StartPlan(p, tr)
+			switch {
+			case err == nil:
+				atomic.AddInt32(&okCount, 1)
+			case errors.Is(err, ErrPlanBusy):
+				atomic.AddInt32(&busyCount, 1)
+			default:
+				t.Errorf("unexpected err: %v", err)
+				atomic.AddInt32(&otherErr, 1)
+			}
+		}(trigger)
+	}
+	close(start)
+	wg.Wait()
+	env.runner.Wait()
+
+	if okCount != 1 || busyCount != workers-1 || otherErr != 0 {
+		t.Fatalf("ok=%d busy=%d other=%d", okCount, busyCount, otherErr)
+	}
+	_, total, err := env.store.ListRuns(storage.ModelEvalRunQuery{PlanID: p.ID})
+	must(t, err)
+	if total != 1 {
+		t.Fatalf("runs created = %d, want 1", total)
+	}
+}
+
+func TestRunner_DailyBudgetReservationConcurrentPlansAndCancelRollover(t *testing.T) {
+	env := newTestEnv(t)
+	// 单次预估 = 0.6（按次计费方便精确控制），每日预算 = 1.0 → 同时只能跑一个计划
+	env.runner.pricer = fakePricer{
+		"fixed-model": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.6},
+	}
+	must(t, env.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 1.0, MaxItemsPerRun: 50}))
+
+	c := env.customCase(t, "daily-budget", 10, false)
+	env.upstream.mu.Lock()
+	env.upstream.delay = 2 * time.Second
+	env.upstream.mu.Unlock()
+
+	p1 := env.plan(t, PlanInput{Name: "p1", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"fixed-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyNever})
+	p2 := env.plan(t, PlanInput{Name: "p2", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"fixed-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyNever})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var started []*storage.ModelEvalRun
+	var budgetErrs []*BudgetError
+	for _, p := range []*storage.ModelEvalPlan{p1, p2} {
+		wg.Add(1)
+		go func(plan *storage.ModelEvalPlan) {
+			defer wg.Done()
+			<-start
+			run, err := env.runner.StartPlan(plan, storage.ModelEvalTriggerManual)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				started = append(started, run)
+				return
+			}
+			var berr *BudgetError
+			if errors.As(err, &berr) {
+				budgetErrs = append(budgetErrs, berr)
+			} else {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}(p)
+	}
+	close(start)
+	wg.Wait()
+
+	if len(started) != 1 || len(budgetErrs) != 1 {
+		t.Fatalf("started=%d budgetErrs=%d", len(started), len(budgetErrs))
+	}
+	if budgetErrs[0].Scope != "daily" || !closeTo(budgetErrs[0].Spent, 0.6) {
+		t.Fatalf("budgetErr = %+v", budgetErrs[0])
+	}
+	// 拒绝启动的计划不能留下 run 记录
+	_, totalRuns, err := env.store.ListRuns(storage.ModelEvalRunQuery{})
+	must(t, err)
+	if totalRuns != 1 {
+		t.Fatalf("total runs = %d, want 1", totalRuns)
+	}
+	// Prepare（估价 API）应把在跑的预留计入 DailySpentUSD 与 ExceedsDaily
+	prep, err := env.runner.Prepare(SpecFromPlan(p2))
+	must(t, err)
+	if !prep.Estimate.ExceedsDaily || !closeTo(prep.Estimate.DailySpentUSD, 0.6) {
+		t.Fatalf("prepare estimate = %+v", prep.Estimate)
+	}
+
+	// 取消在跑的 run 后预留必须释放，另一个计划可立即启动
+	_, err = env.runner.Cancel(started[0].ID)
+	must(t, err)
+	env.runner.Wait()
+
+	// 切到可控时钟测试跨日清零
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 16, 23, 59, 0, 0, time.Local)
+	env.runner.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	runDay1, err := env.runner.StartPlan(p1, storage.ModelEvalTriggerManual)
+	must(t, err)
+	// 当日再启动 p2 被预留拦截
+	if _, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual); err == nil {
+		t.Fatal("p2 should be blocked by day1 reservation")
+	}
+	// 跨日到次日 00:01：旧日预留自动清零，p2 可启动；随后取消两个 run 释放无害
+	nowMu.Lock()
+	curNow = time.Date(2026, 12, 17, 0, 1, 0, 0, time.Local)
+	nowMu.Unlock()
+	runDay2, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual)
+	must(t, err)
+	_, _ = env.runner.Cancel(runDay1.ID)
+	_, _ = env.runner.Cancel(runDay2.ID)
+	env.runner.Wait()
+
+	if rem := env.runner.reservedTotal(curNow); rem != 0 {
+		t.Fatalf("reservation leaked after cancel/finish: %v", rem)
+	}
+}
+
+func TestRunner_InflightCostPreventsConcurrentOverspend(t *testing.T) {
+	env := newTestEnv(t)
+	// 每项预估 $0.15，共 3 项总预估 $0.45 <= MaxCostUSD $0.50（可通过 Start）。
+	// 并发=2：
+	// - 第 1 项快速完成，实际花费 $0.30（< $0.50，单靠 actualCost 不会停）；
+	// - 第 2 项卡在 barrier（在途预估 $0.15）；
+	// - 第 3 项（预估 $0.15）准备启动时：actual($0.30) + inflight($0.15) + est($0.15) = $0.60 > $0.50 → 跳过！
+	env.runner.pricer = fakePricer{
+		"est-model": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.15},
+	}
+	item2Started := make(chan struct{})
+	releaseItem2 := make(chan struct{})
+	item1Done := make(chan struct{})
+	var callNum int32
+	// 用独立 request_id + stubUsageLookup 给每次调用精确的实际费用（无真实网络、无 sleep 抖动）
+	lookup := &stubUsageLookup{}
+	lookup.set(
+		storage.GatewayUsageLog{RequestID: "req-1", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.30, ActualCost: 0.30},
+		storage.GatewayUsageLog{RequestID: "req-2", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.15, ActualCost: 0.15},
+		storage.GatewayUsageLog{RequestID: "req-3", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.15, ActualCost: 0.15},
+	)
+	env.runner.invoker = &Invoker{
+		Usage:     lookup,
+		UsageWait: 20 * time.Millisecond,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := atomic.AddInt32(&callNum, 1)
+			w.Header().Set("Content-Type", "application/json")
+			switch n {
+			case 1:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "req-1")
+				defer close(item1Done)
+			case 2:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "req-2")
+				close(item2Started)
+				<-releaseItem2
+			default:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "req-3")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"21"}}]}`)
+		}),
+	}
+
+	c := env.customCase(t, "inflight-budget", 10, false)
+	run, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"est-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 3, Concurrency: 2, MaxCostUSD: 0.50,
+	}})
+	must(t, err)
+
+	// 等第 1 项与第 2 项都已启动，再稍等主循环尝试调度第 3 项（此时第 1 项完成、第 2 项仍在途）
+	<-item2Started
+	<-item1Done
+	// 轮询直到第 3 项被跳过写入库（最多 1s）
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := env.store.FindRun(run.ID)
+		if got != nil && got.Skipped >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(releaseItem2)
+
+	final := env.waitRun(t, run.ID)
+	if gotCalls := atomic.LoadInt32(&callNum); gotCalls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (3rd item must be skipped by inflight budget)", gotCalls)
+	}
+	if final.Status != storage.ModelEvalRunBudgetExceeded || final.Passed != 2 || final.Skipped != 1 {
+		t.Fatalf("run = %+v", final)
+	}
+	results, err := env.store.ListResults(run.ID)
+	must(t, err)
+	skippedFound := false
+	for _, r := range results {
+		if r.Status == storage.ModelEvalResultSkipped {
+			skippedFound = true
+			if !strings.Contains(r.ErrorMessage, "预估将超过费用上限") {
+				t.Fatalf("skipped reason = %q", r.ErrorMessage)
+			}
+		}
+	}
+	if !skippedFound {
+		t.Fatalf("expected a skipped result: %+v", results)
+	}
+}
+
+func TestRunner_InflightZeroEstimateItemStillAllowed(t *testing.T) {
+	env := newTestEnv(t)
+	// unpriced 模型预估=0，即使已花 $0.40 且上限 $0.50，预估=0 的项仍允许执行
+	env.runner.pricer = fakePricer{
+		"priced-m": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.40},
+	}
+	lookup := &stubUsageLookup{}
+	lookup.set(
+		storage.GatewayUsageLog{RequestID: "req-p", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.40, ActualCost: 0.40},
+		storage.GatewayUsageLog{RequestID: "req-f", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0, ActualCost: 0},
+	)
+	var n int32
+	env.runner.invoker = &Invoker{
+		Usage:     lookup,
+		UsageWait: 20 * time.Millisecond,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if atomic.AddInt32(&n, 1) == 1 {
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "req-p")
+			} else {
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "req-f")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"21"}}]}`)
+		}),
+	}
+	c := env.customCase(t, "zero-est", 10, false)
+	run, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"priced-m", "unpriced-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Concurrency: 1, MaxCostUSD: 0.50,
+	}})
+	must(t, err)
+	final := env.waitRun(t, run.ID)
+	if final.Status != storage.ModelEvalRunSucceeded || final.Passed != 2 || final.Skipped != 0 {
+		t.Fatalf("run = %+v", final)
+	}
+}
+
+func TestRunner_ResultPersistenceFailureMarksRunFailed(t *testing.T) {
+	t.Run("runItem save failure turns succeeded run into failed with error", func(t *testing.T) {
+		env := newTestEnv(t)
+		c := env.customCase(t, "save-fail", 10, false)
+		var n int32
+		env.runner.saveResultFn = func(res *storage.ModelEvalResult) error {
+			if atomic.AddInt32(&n, 1) == 2 {
+				return errors.New("disk full")
+			}
+			return env.store.CreateResult(res)
+		}
+		run, err := env.runner.Start(StartOptions{Spec: RunSpec{
+			GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+			Repeat: 2, Concurrency: 1,
+		}})
+		must(t, err)
+		final := env.waitRun(t, run.ID)
+		if final.Status != storage.ModelEvalRunFailed {
+			t.Fatalf("status = %s, want failed (run=%+v)", final.Status, final)
+		}
+		if !strings.Contains(final.Error, "1 条结果写入失败") || !strings.Contains(final.Error, "disk full") {
+			t.Fatalf("error = %q", final.Error)
+		}
+	})
+
+	t.Run("saveSkipped failure preserves budget_exceeded status and records error", func(t *testing.T) {
+		env := newTestEnv(t)
+		c := env.customCase(t, "skip-save-fail", 10, false)
+		env.upstream.set("21", 100000) // 第一项实际 $1 > MaxCostUSD 0.5 → 其余项跳过
+		env.runner.saveResultFn = func(res *storage.ModelEvalResult) error {
+			if res.Status == storage.ModelEvalResultSkipped {
+				return errors.New("insert skipped boom")
+			}
+			return env.store.CreateResult(res)
+		}
+		run, err := env.runner.Start(StartOptions{Spec: RunSpec{
+			GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+			Repeat: 2, Concurrency: 1, MaxCostUSD: 0.5,
+		}})
+		must(t, err)
+		final := env.waitRun(t, run.ID)
+		if final.Status != storage.ModelEvalRunBudgetExceeded {
+			t.Fatalf("status = %s, want budget_exceeded", final.Status)
+		}
+		if !strings.Contains(final.Error, "1 条结果写入失败") || !strings.Contains(final.Error, "insert skipped boom") {
+			t.Fatalf("error = %q", final.Error)
+		}
+	})
 }

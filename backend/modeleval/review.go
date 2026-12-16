@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,18 @@ func (in *ReviewInput) normalize() error {
 	return nil
 }
 
+// ensureRunFinishedForReview 禁止在运行仍处于 queued/running 时复核或撤销，避免与运行中 tally 覆盖竞争。
+func (r *Runner) ensureRunFinishedForReview(runID uint) error {
+	run, err := r.store.FindRun(runID)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(storage.ModelEvalRunActive, run.Status) {
+		return fmt.Errorf("%w：运行尚未结束，暂不能复核", storage.ErrReviewConflict)
+	}
+	return nil
+}
+
 // Review 提交人工复核：pending_review → pass / fail，记录复核人与时间，再更新运行计数与序列状态。
 func (r *Runner) Review(resultID uint, in ReviewInput, reviewer string) (*storage.ModelEvalResult, error) {
 	if err := in.normalize(); err != nil {
@@ -46,6 +59,9 @@ func (r *Runner) Review(resultID uint, in ReviewInput, reviewer string) (*storag
 	}
 	res, err := r.store.FindResult(resultID)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureRunFinishedForReview(res.RunID); err != nil {
 		return nil, err
 	}
 	if !res.NeedsReview {
@@ -71,6 +87,9 @@ func (r *Runner) Review(resultID uint, in ReviewInput, reviewer string) (*storag
 func (r *Runner) UndoReview(resultID uint) (*storage.ModelEvalResult, error) {
 	res, err := r.store.FindResult(resultID)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureRunFinishedForReview(res.RunID); err != nil {
 		return nil, err
 	}
 	if !res.NeedsReview {
@@ -119,6 +138,13 @@ func (r *Runner) afterReviewChange(resultID uint) (*storage.ModelEvalResult, err
 		return res, err
 	}
 	if prev != nil && prev.LastRunID > run.ID {
+		// 旧运行复核不重算序列 pass/fail 也不发 failed/recovered，但若该序列已无待复核项，
+		// 仍需清除 review_notified，避免后续新运行的待复核汇总永久被去重吞掉。
+		if prev.ReviewNotified {
+			if err := r.store.ClearReviewNotifiedIfNoPending(res.SeriesKey); err != nil {
+				return res, err
+			}
+		}
 		return res, nil
 	}
 	policy := plan.NotifyPolicy

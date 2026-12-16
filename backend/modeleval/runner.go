@@ -65,6 +65,13 @@ type Runner struct {
 
 	now            func() time.Time
 	heartbeatEvery time.Duration
+	saveResultFn   func(*storage.ModelEvalResult) error // 测试用结果持久化钩子；nil 时调用 r.store.CreateResult
+
+	startMu sync.Mutex // 串行化 Start 的每日预算校验、预留与创建
+
+	budgetMu    sync.Mutex
+	reserved    map[uint]float64 // 进程内运行中的每日预算预留（runID -> EstimatedCost）
+	reservedDay string           // 预留所属本地自然日，跨日清零
 
 	mu     sync.Mutex
 	active map[uint]context.CancelFunc
@@ -86,6 +93,7 @@ func NewRunner(d RunnerDeps) *Runner {
 		store: d.Store, keys: d.Keys, invoker: d.Invoker, pricer: d.Pricer, notifier: d.Notifier, log: log,
 		now:            time.Now,
 		heartbeatEvery: 15 * time.Second,
+		reserved:       map[uint]float64{},
 		active:         map[uint]context.CancelFunc{},
 		subs:           map[uint]map[chan struct{}]struct{}{},
 		baseCtx:        ctx,
@@ -107,6 +115,46 @@ type Prepared struct {
 func startOfDay(t time.Time) time.Time {
 	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+}
+
+func budgetDayKey(t time.Time) string {
+	return startOfDay(t).Format("2006-01-02")
+}
+
+// reservedTotal 返回当日进程内其它未结束运行的预算预留合计；跨日自动清零旧日预留。
+func (r *Runner) reservedTotal(now time.Time) float64 {
+	today := budgetDayKey(now)
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	if r.reservedDay != today {
+		clear(r.reserved)
+		r.reservedDay = today
+	}
+	var sum float64
+	for _, v := range r.reserved {
+		sum += v
+	}
+	return sum
+}
+
+func (r *Runner) reserveBudget(runID uint, amount float64, now time.Time) {
+	today := budgetDayKey(now)
+	r.budgetMu.Lock()
+	if r.reserved == nil {
+		r.reserved = map[uint]float64{}
+	}
+	if r.reservedDay != today {
+		clear(r.reserved)
+		r.reservedDay = today
+	}
+	r.reserved[runID] = amount
+	r.budgetMu.Unlock()
+}
+
+func (r *Runner) releaseReservation(runID uint) {
+	r.budgetMu.Lock()
+	delete(r.reserved, runID)
+	r.budgetMu.Unlock()
 }
 
 // Prepare 校验规格、密钥与用例，展开组合并预估费用（不检查是否超限）。
@@ -151,10 +199,12 @@ func (r *Runner) Prepare(spec RunSpec) (*Prepared, error) {
 	est.ExceedsMaxCost = spec.MaxCostUSD > 0 && est.TotalCost > spec.MaxCostUSD
 	est.DailyBudgetUSD = settings.DailyBudgetUSD
 	if settings.DailyBudgetUSD > 0 {
-		spent, err := r.store.SumActualCostSince(startOfDay(r.now()))
+		now := r.now()
+		spent, err := r.store.SumActualCostSince(startOfDay(now))
 		if err != nil {
 			return nil, err
 		}
+		spent += r.reservedTotal(now)
 		est.DailySpentUSD = spent
 		est.ExceedsDaily = spent+est.TotalCost > settings.DailyBudgetUSD
 	}
@@ -178,10 +228,48 @@ func (r *Runner) Start(opts StartOptions) (*storage.ModelEvalRun, error) {
 	if est.ExceedsMaxCost {
 		return nil, &BudgetError{Scope: "run", Estimate: est.TotalCost, Limit: prep.Spec.MaxCostUSD}
 	}
-	if est.ExceedsDaily {
-		return nil, &BudgetError{Scope: "daily", Estimate: est.TotalCost, Limit: est.DailyBudgetUSD, Spent: est.DailySpentUSD}
+	if hasFingerprintCase(prep.Cases) {
+		checkCtx, checkCancel := context.WithTimeout(r.baseCtx, 2*time.Minute)
+		err := preflightCheck(checkCtx)
+		checkCancel()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+
+	if opts.Plan != nil {
+		busy, err := r.store.HasActiveRun(opts.Plan.ID)
+		if err != nil {
+			return nil, err
+		}
+		if busy {
+			return nil, ErrPlanBusy
+		}
+	}
+
+	settings, err := r.store.GetSettings()
+	if err != nil {
+		return nil, err
 	}
 	now := r.now()
+	dailyBudget := settings.DailyBudgetUSD
+	var spent, othersReserved float64
+	if dailyBudget > 0 {
+		spent, err = r.store.SumActualCostSince(startOfDay(now))
+		if err != nil {
+			return nil, err
+		}
+		othersReserved = r.reservedTotal(now)
+		if spent+othersReserved+est.TotalCost > dailyBudget {
+			return nil, &BudgetError{
+				Scope: "daily", Estimate: est.TotalCost, Limit: dailyBudget, Spent: spent + othersReserved,
+			}
+		}
+	}
+
 	trigger := opts.Trigger
 	if trigger == "" {
 		trigger = storage.ModelEvalTriggerManual
@@ -202,13 +290,26 @@ func (r *Runner) Start(opts StartOptions) (*storage.ModelEvalRun, error) {
 		id := opts.Plan.ID
 		run.PlanID = &id
 		run.PlanName = opts.Plan.Name
+		created, err := r.store.CreateRunIfPlanIdle(run)
+		if err != nil {
+			return nil, err
+		}
+		if !created {
+			return nil, ErrPlanBusy
+		}
+	} else {
+		if err := r.store.CreateRun(run); err != nil {
+			return nil, err
+		}
 	}
-	if err := r.store.CreateRun(run); err != nil {
-		return nil, err
-	}
+
+	r.reserveBudget(run.ID, est.TotalCost, now)
 	dailyRemain := -1.0
-	if est.DailyBudgetUSD > 0 {
-		dailyRemain = est.DailyBudgetUSD - est.DailySpentUSD
+	if dailyBudget > 0 {
+		dailyRemain = dailyBudget - spent - othersReserved
+		if dailyRemain < 0 {
+			dailyRemain = 0
+		}
 	}
 	ctx, cancel := context.WithCancel(r.baseCtx)
 	r.mu.Lock()
@@ -377,9 +478,40 @@ func budgetReached(spent, limit, dailyRemain float64) bool {
 	return dailyRemain >= 0 && spent >= dailyRemain
 }
 
+// budgetExceeded 预估累计费用是否会超过单次上限或当日剩余预算（limit / dailyRemain 小于 0 表示不限）。
+func budgetExceeded(projected, limit, dailyRemain float64) bool {
+	if limit > 0 && projected > limit {
+		return true
+	}
+	return dailyRemain >= 0 && projected > dailyRemain
+}
+
+// applyResultSaveFailure 当存在结果落库失败时，避免运行被误标为 succeeded/partial，并拼接明确错误说明。
+func applyResultSaveFailure(status, existingErr string, failCount int, firstErr error) (string, string) {
+	if failCount <= 0 {
+		return status, existingErr
+	}
+	saveMsg := fmt.Sprintf("%d 条结果写入失败：%v", failCount, firstErr)
+	if status != storage.ModelEvalRunCanceled && status != storage.ModelEvalRunBudgetExceeded {
+		status = storage.ModelEvalRunFailed
+	}
+	if existingErr != "" {
+		return status, existingErr + "；" + saveMsg
+	}
+	return status, saveMsg
+}
+
+func (r *Runner) saveResult(res *storage.ModelEvalResult) error {
+	if r.saveResultFn != nil {
+		return r.saveResultFn(res)
+	}
+	return r.store.CreateResult(res)
+}
+
 func (r *Runner) execute(ctx context.Context, cancel context.CancelFunc, run *storage.ModelEvalRun, prep *Prepared, dailyRemain float64) {
 	defer r.wg.Done()
 	defer func() {
+		r.releaseReservation(run.ID)
 		r.mu.Lock()
 		delete(r.active, run.ID)
 		r.mu.Unlock()
@@ -391,14 +523,29 @@ func (r *Runner) execute(ctx context.Context, cancel context.CancelFunc, run *st
 	spec := prep.Spec
 	limit := spec.MaxCostUSD
 	var (
-		mu        sync.Mutex
-		writeMu   sync.Mutex // 串行化进度写库，保证落库的计数单调递增
-		t         tally
-		budgetHit bool
-		wg        sync.WaitGroup
+		mu            sync.Mutex
+		writeMu       sync.Mutex // 串行化进度写库，保证落库的计数单调递增
+		t             tally
+		inflightCost  float64
+		budgetHit     bool
+		saveFailCount int
+		firstSaveErr  error
+		wg            sync.WaitGroup
 	)
-	record := func(res *storage.ModelEvalResult) {
+	record := func(res *storage.ModelEvalResult, est float64, saveErr error) {
 		mu.Lock()
+		if est > 0 {
+			inflightCost -= est
+			if inflightCost < 0 {
+				inflightCost = 0
+			}
+		}
+		if saveErr != nil {
+			saveFailCount++
+			if firstSaveErr == nil {
+				firstSaveErr = saveErr
+			}
+		}
 		t.add(res)
 		if budgetReached(t.actualCost, limit, dailyRemain) {
 			budgetHit = true
@@ -417,40 +564,66 @@ func (r *Runner) execute(ctx context.Context, cancel context.CancelFunc, run *st
 	over := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		if !budgetHit && budgetReached(t.actualCost, limit, dailyRemain) {
+		if budgetReached(t.actualCost, limit, dailyRemain) {
 			budgetHit = true
+			return true
 		}
-		return budgetHit
+		return false
+	}
+	tryReserveItem := func(est float64) (bool, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if budgetReached(t.actualCost, limit, dailyRemain) {
+			budgetHit = true
+			return false, "已达费用上限，跳过"
+		}
+		if est > 0 && budgetExceeded(t.actualCost+inflightCost+est, limit, dailyRemain) {
+			budgetHit = true
+			return false, "预估将超过费用上限，跳过"
+		}
+		inflightCost += est
+		return true, ""
 	}
 	sem := make(chan struct{}, spec.Concurrency)
 	for i, it := range prep.Items {
+		est := prep.PerItem[i]
 		if ctx.Err() != nil {
-			record(r.saveSkipped(run, it, prep.PerItem[i], r.cancelReason()))
+			res, err := r.saveSkipped(run, it, est, r.cancelReason())
+			record(res, 0, err)
 			continue
 		}
 		if over() {
-			record(r.saveSkipped(run, it, prep.PerItem[i], "已达费用上限，跳过"))
+			res, err := r.saveSkipped(run, it, est, "已达费用上限，跳过")
+			record(res, 0, err)
 			continue
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			record(r.saveSkipped(run, it, prep.PerItem[i], r.cancelReason()))
+			res, err := r.saveSkipped(run, it, est, r.cancelReason())
+			record(res, 0, err)
 			continue
 		}
-		// 等待并发槽期间其它项可能已把费用推过上限
-		if over() {
+		if ctx.Err() != nil {
 			<-sem
-			record(r.saveSkipped(run, it, prep.PerItem[i], "已达费用上限，跳过"))
+			res, err := r.saveSkipped(run, it, est, r.cancelReason())
+			record(res, 0, err)
+			continue
+		}
+		// 等待并发槽期间其它项可能已把费用推过上限，或在途预估叠加当前项将超过上限
+		if ok, reason := tryReserveItem(est); !ok {
+			<-sem
+			res, err := r.saveSkipped(run, it, est, reason)
+			record(res, 0, err)
 			continue
 		}
 		wg.Add(1)
 		go func(it Item, est float64) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			res := r.runItem(ctx, run, it, spec, est)
-			record(res)
-		}(it, prep.PerItem[i])
+			res, err := r.runItem(ctx, run, it, spec, est)
+			record(res, est, err)
+		}(it, est)
 	}
 	wg.Wait()
 	stopHB()
@@ -459,16 +632,31 @@ func (r *Runner) execute(ctx context.Context, cancel context.CancelFunc, run *st
 	mu.Lock()
 	status := finalRunStatus(canceled, budgetHit, &t)
 	fields := t.fields()
+	actualCost := t.actualCost
+	failedSaves := saveFailCount
+	saveErr := firstSaveErr
 	mu.Unlock()
 	finished := r.now()
+	var errMsg string
+	switch {
+	case canceled && r.baseCtx.Err() != nil:
+		errMsg = "服务停止，运行中断"
+	case status == storage.ModelEvalRunBudgetExceeded:
+		if budgetReached(actualCost, limit, dailyRemain) {
+			errMsg = fmt.Sprintf("实际费用 $%.4f 已达上限，剩余项已跳过", actualCost)
+		} else {
+			errMsg = fmt.Sprintf("预估将超过费用上限（实际费用 $%.4f），部分项已跳过", actualCost)
+		}
+	}
+	if failedSaves > 0 {
+		status, errMsg = applyResultSaveFailure(status, errMsg, failedSaves, saveErr)
+		r.log.Error("model eval run result persistence failed", "run_id", run.ID, "failed_count", failedSaves, "err", saveErr)
+	}
 	fields["status"] = status
 	fields["finished_at"] = finished
 	fields["heartbeat_at"] = finished
-	switch {
-	case canceled && r.baseCtx.Err() != nil:
-		fields["error"] = "服务停止，运行中断"
-	case status == storage.ModelEvalRunBudgetExceeded:
-		fields["error"] = fmt.Sprintf("实际费用 $%.4f 已达上限，剩余项已跳过", t.actualCost)
+	if errMsg != "" {
+		fields["error"] = errMsg
 	}
 	if err := r.store.UpdateRunFields(run.ID, fields); err != nil {
 		r.log.Error("model eval finalize run failed", "run_id", run.ID, "err", err)
@@ -530,42 +718,45 @@ func (r *Runner) baseResult(run *storage.ModelEvalRun, it Item, est float64) sto
 	}
 }
 
-func (r *Runner) saveSkipped(run *storage.ModelEvalRun, it Item, est float64, reason string) *storage.ModelEvalResult {
+func (r *Runner) saveSkipped(run *storage.ModelEvalRun, it Item, est float64, reason string) (*storage.ModelEvalResult, error) {
 	res := r.baseResult(run, it, est)
 	res.Status = storage.ModelEvalResultSkipped
 	res.ErrorType = "skipped"
 	res.ErrorMessage = reason
-	if err := r.store.CreateResult(&res); err != nil {
-		r.log.Warn("model eval save skipped result failed", "run_id", run.ID, "err", err)
+	err := r.saveResult(&res)
+	if err != nil {
+		r.log.Error("model eval save skipped result failed", "run_id", run.ID, "err", err)
 	}
-	return &res
+	return &res, err
 }
 
-// runItem 执行一个组合并落库结果。
-func (r *Runner) runItem(ctx context.Context, run *storage.ModelEvalRun, it Item, spec RunSpec, est float64) *storage.ModelEvalResult {
+// runItem 执行一个组合并落库结果；返回结果及落库错误（落库失败不可静默忽略）。
+func (r *Runner) runItem(ctx context.Context, run *storage.ModelEvalRun, it Item, spec RunSpec, est float64) (result *storage.ModelEvalResult, saveErr error) {
 	res := r.baseResult(run, it, est)
 	started := r.now()
 	res.StartedAt = &started
 	defer func() {
-		if err := r.store.CreateResult(&res); err != nil {
-			r.log.Warn("model eval save result failed", "run_id", run.ID, "err", err)
+		if err := r.saveResult(&res); err != nil {
+			r.log.Error("model eval save result failed", "run_id", run.ID, "err", err)
+			saveErr = err
 		}
+		result = &res
 	}()
 
 	exec, err := ExecutorFor(it.Case)
 	if err != nil {
 		setError(&res, "config", err.Error())
-		return &res
+		return &res, nil
 	}
 	judge, err := JudgeFor(it.Case.JudgeType)
 	if err != nil {
 		setError(&res, "config", err.Error())
-		return &res
+		return &res, nil
 	}
 	prompts, err := exec.Prompts(ctx, it.Case)
 	if err != nil {
 		setError(&res, "config", err.Error())
-		return &res
+		return &res, nil
 	}
 	itemCtx, cancel := context.WithTimeout(ctx, time.Duration(spec.TimeoutSec)*time.Second)
 	defer cancel()
@@ -606,13 +797,13 @@ func (r *Runner) runItem(ctx context.Context, run *storage.ModelEvalRun, it Item
 	res.OutputTruncated = t1 || t2 || t3
 	res.Warning = strings.Join(warnings, "；")
 	if res.Status != "" {
-		return &res
+		return &res, nil
 	}
 	judgeCtx := withFingerprintExpect(itemCtx, FingerprintExpect{Families: spec.FingerprintExpect, TopK: spec.FingerprintTopK})
 	verdict, err := judge.Judge(judgeCtx, it.Case, outs)
 	if err != nil {
 		setError(&res, "judge", err.Error())
-		return &res
+		return &res, nil
 	}
 	res.Status = verdict.Status
 	res.NeedsReview = verdict.NeedsReview
@@ -626,7 +817,7 @@ func (r *Runner) runItem(ctx context.Context, run *storage.ModelEvalRun, it Item
 		res.FingerprintTop1 = truncateRunes(top1, 200)
 	}
 	res.Verdict = mustJSON(verdict)
-	return &res
+	return &res, nil
 }
 
 func setError(res *storage.ModelEvalResult, typ, msg string) {

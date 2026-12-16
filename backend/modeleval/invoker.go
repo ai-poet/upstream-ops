@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,7 @@ type Invoker struct {
 	Handler   http.Handler
 	Usage     UsageLookup
 	UserAgent string
-	// UsageWait 等待用量日志落库的最长时间（网关在 handler 返回前同步写入，这里只做兜底轮询）。
+	// UsageWait 兜底轮询用量日志的最长时间（仅在同步 collector 未收集到记录时使用，保留外部 Usage 兼容）。
 	UsageWait time.Duration
 	// MaxBody 响应体最多缓存的字节数，超出部分丢弃并标记截断。
 	MaxBody int
@@ -67,8 +68,18 @@ func (iv *Invoker) Invoke(ctx context.Context, req InvokeRequest) *InvokeResult 
 	}
 	res.ExpectedEffort = built.ExpectedEffort
 
+	var (
+		usageMu   sync.Mutex
+		collected []storage.GatewayUsageLog
+	)
+	reqCtx := gateway.WithInternalGatewayKey(ctx, req.GatewayKeyID)
+	reqCtx = gateway.WithUsageCollector(reqCtx, func(log storage.GatewayUsageLog) {
+		usageMu.Lock()
+		collected = append(collected, log)
+		usageMu.Unlock()
+	})
 	httpReq, err := http.NewRequestWithContext(
-		gateway.WithInternalGatewayKey(ctx, req.GatewayKeyID),
+		reqCtx,
 		http.MethodPost, built.Path, bytes.NewReader(built.Body),
 	)
 	if err != nil {
@@ -108,33 +119,71 @@ func (iv *Invoker) Invoke(ctx context.Context, req InvokeRequest) *InvokeResult 
 	if err := ctx.Err(); err != nil {
 		res.Err = err
 	}
-	if res.RequestID != "" && iv.Usage != nil {
-		res.Attempts = iv.waitUsage(ctx, res.RequestID)
-		for i := range res.Attempts {
-			if res.FinalUsage == nil || res.Attempts[i].Attempt >= res.FinalUsage.Attempt {
-				res.FinalUsage = &res.Attempts[i]
-			}
-		}
+	usageMu.Lock()
+	rawAttempts := append([]storage.GatewayUsageLog(nil), collected...)
+	usageMu.Unlock()
+	if len(rawAttempts) == 0 && res.RequestID != "" && iv.Usage != nil {
+		rawAttempts = iv.waitUsage(ctx, res.RequestID)
 	}
+	res.Attempts, res.FinalUsage = normalizeUsageAttempts(rawAttempts)
 	return res
 }
 
-// waitUsage 轮询用量日志，直到出现记录或超时。ctx 已取消时仍短暂查询一次（网关可能已记账）。
+// normalizeUsageAttempts 按 Attempt 升序整理尝试记录；同 attempt 保留最后收到的一条，
+// FinalUsage 取 attempt 最大（同 attempt 最后收到）的那条。
+func normalizeUsageAttempts(raw []storage.GatewayUsageLog) ([]storage.GatewayUsageLog, *storage.GatewayUsageLog) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	byAttempt := make(map[int]storage.GatewayUsageLog, len(raw))
+	order := make([]int, 0, len(raw))
+	for _, item := range raw {
+		if _, exists := byAttempt[item.Attempt]; !exists {
+			order = append(order, item.Attempt)
+		}
+		byAttempt[item.Attempt] = item
+	}
+	sort.Ints(order)
+	out := make([]storage.GatewayUsageLog, 0, len(order))
+	for _, att := range order {
+		out = append(out, byAttempt[att])
+	}
+	return out, &out[len(out)-1]
+}
+
+// waitUsage 兜底轮询用量日志：仅在进程内同步 collector 未收到记录时触发（如未进入 recordUsage
+// 的失败场景或外部自定义 Handler）。不把查到的第一行当作完整尝试列表，而是持续轮询直到超时或
+// ctx 取消后返回已有记录；ctx 已取消时仍查询一次（网关可能已完成落库）。
 func (iv *Invoker) waitUsage(ctx context.Context, requestID string) []storage.GatewayUsageLog {
 	wait := iv.UsageWait
 	if wait <= 0 {
 		wait = 3 * time.Second
 	}
 	deadline := time.Now().Add(wait)
+	var latest []storage.GatewayUsageLog
 	for {
 		rows, err := iv.Usage.ListByRequestID(requestID)
 		if err == nil && len(rows) > 0 {
-			return rows
+			latest = rows
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return rows
+		rem := time.Until(deadline)
+		if rem <= 0 || ctx.Err() != nil {
+			return latest
 		}
-		time.Sleep(100 * time.Millisecond)
+		sleep := 100 * time.Millisecond
+		if rem < sleep {
+			sleep = rem
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if rows, err := iv.Usage.ListByRequestID(requestID); err == nil && len(rows) > 0 {
+				latest = rows
+			}
+			return latest
+		case <-timer.C:
+		}
 	}
 }
 

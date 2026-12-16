@@ -52,6 +52,28 @@ func currentDubiasLoader() *DubiasLoader {
 	return dubiasLoader
 }
 
+// hasFingerprintCase 判断用例列表是否包含指纹用例。
+func hasFingerprintCase(cases []storage.ModelEvalCase) bool {
+	for i := range cases {
+		if cases[i].Kind == "fingerprint" || cases[i].JudgeType == JudgeFingerprint {
+			return true
+		}
+	}
+	return false
+}
+
+// preflightCheck 启动前验证 dubias 参考数据可用，避免先产生上游调用费用后再因缺数据失败。
+func preflightCheck(ctx context.Context) error {
+	loader := currentDubiasLoader()
+	if loader == nil {
+		return fmt.Errorf("%w：未配置 modelEval.dubias", ErrDubiasDataMissing)
+	}
+	if _, err := loader.Detector(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
 // FingerprintExpect 计划中的指纹期望。
 type FingerprintExpect struct {
 	Families []string `json:"families"`

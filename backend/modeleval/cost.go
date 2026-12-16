@@ -59,36 +59,112 @@ type Estimate struct {
 	HighCostEffort bool           `json:"high_cost_effort"`
 }
 
-// priceTokens 按单价计算费用；按次计费模型用 PerRequestPrice。返回 (费用, 是否有价)。
-func priceTokens(p pricing.ModelPricing, in, out int) (float64, bool) {
-	if p.BillingMode == pricing.BillingModePerRequest && p.PerRequestPrice > 0 {
-		return p.PerRequestPrice, true
+// hasPricing 判断价目是否具备可计费价格（与网关计费语义一致）。
+func hasPricing(p pricing.ModelPricing) bool {
+	if p.BillingMode == pricing.BillingModePerRequest {
+		if p.PerRequestPrice > 0 {
+			return true
+		}
+		for _, tier := range p.RequestTiers {
+			if tier.PerRequestPrice > 0 {
+				return true
+			}
+		}
+		return false
 	}
-	if !p.HasTokenPrice() {
-		return 0, false
+	if p.HasTokenPrice() {
+		return true
 	}
-	return float64(in)*p.InputPricePerToken + float64(out)*p.OutputPricePerToken, true
+	for _, tier := range p.ContextTiers {
+		if tier.InputPricePerToken > 0 || tier.OutputPricePerToken > 0 || tier.ReasoningPricePerToken > 0 {
+			return true
+		}
+	}
+	return false
 }
 
-// estimateItem 优先用同组合上次的 token 用量；没有历史时输入按提示词长度、输出按 MaxOutputTokens。
-func estimateItem(pricer Pricer, history ComboHistory, it Item, prompt PromptSpec) ItemEstimate {
+// priceTokens 复用网关计费逻辑计算费用（含推理等级倍率、长上下文分档、独立推理价、按次计费）。
+// 返回 (费用, 是否有价)。
+func priceTokens(p pricing.ModelPricing, in, out, reasoning int, effort string, reqCount int) (float64, bool) {
+	if !hasPricing(p) {
+		return 0, false
+	}
+	if reqCount <= 0 {
+		reqCount = 1
+	}
+	breakdown := pricing.CalculateCostWithBillingInput(
+		p,
+		pricing.UsageTokens{
+			InputTokens:     in,
+			OutputTokens:    out,
+			ReasoningTokens: reasoning,
+		},
+		1, 1, "",
+		pricing.BillingInput{
+			RequestCount:    reqCount,
+			ReasoningEffort: effort,
+		},
+	)
+	return breakdown.TotalCost, true
+}
+
+// estimateItem 预估单个组合（comboKey 维度）：优先查一次历史整项用量，命中后不再按 PromptSpec 重复叠加；
+// 无历史时遍历 prompts 逐个粗估并累加（per-request 每个 prompt 各计一次）。
+func estimateItem(pricer Pricer, history ComboHistory, it Item, comboKey string) (ItemEstimate, error) {
 	est := ItemEstimate{Model: it.Model, CaseKey: it.Case.Key, Protocol: it.Protocol, Effort: it.Effort}
+	exec, err := ExecutorFor(it.Case)
+	if err != nil {
+		return est, err
+	}
+	var p pricing.ModelPricing
+	if pricer != nil {
+		p = pricer.Resolve(it.Model)
+	}
 	var last *storage.ModelEvalResult
 	if history != nil {
-		last, _ = history.LastComboUsage(ComboKey(it.Model, it.Case.Key, it.Protocol, it.Effort))
+		last, _ = history.LastComboUsage(comboKey)
 	}
 	if last != nil {
 		est.InputTokens = last.InputTokens + last.CacheReadTokens
 		est.OutputTokens = last.OutputTokens
 		est.FromHistory = true
-	} else {
-		est.InputTokens = approxPromptTokens(prompt)
-		est.OutputTokens = effectiveMaxTokens(prompt)
+		if pricer != nil {
+			reqCount := 1
+			if p.BillingMode == pricing.BillingModePerRequest {
+				prompts, err := exec.Prompts(context.Background(), it.Case)
+				if err != nil {
+					return est, fmt.Errorf("用例 %s：%w", it.Case.Key, err)
+				}
+				if len(prompts) > 0 {
+					reqCount = len(prompts)
+				}
+			}
+			est.Cost, est.Priced = priceTokens(p, est.InputTokens, est.OutputTokens, last.ReasoningTokens, it.Effort, reqCount)
+		}
+		return est, nil
+	}
+	prompts, err := exec.Prompts(context.Background(), it.Case)
+	if err != nil {
+		return est, fmt.Errorf("用例 %s：%w", it.Case.Key, err)
+	}
+	if len(prompts) == 0 {
+		return est, nil
 	}
 	if pricer != nil {
-		est.Cost, est.Priced = priceTokens(pricer.Resolve(it.Model), est.InputTokens, est.OutputTokens)
+		est.Priced = true
 	}
-	return est
+	for _, prompt := range prompts {
+		in := approxPromptTokens(prompt)
+		out := effectiveMaxTokens(prompt)
+		est.InputTokens += in
+		est.OutputTokens += out
+		if pricer != nil {
+			cost, priced := priceTokens(p, in, out, 0, it.Effort, 1)
+			est.Cost += cost
+			est.Priced = est.Priced && priced
+		}
+	}
+	return est, nil
 }
 
 // EstimateItems 预估整批组合的费用，并返回每个组合的预估值（与 items 下标对应）。
@@ -106,22 +182,10 @@ func EstimateItems(pricer Pricer, history ComboHistory, items []Item) (*Estimate
 		key := ComboKey(it.Model, it.Case.Key, it.Protocol, it.Effort)
 		est, ok := cache[key]
 		if !ok {
-			exec, err := ExecutorFor(it.Case)
+			var err error
+			est, err = estimateItem(pricer, history, it, key)
 			if err != nil {
 				return nil, nil, err
-			}
-			prompts, err := exec.Prompts(context.Background(), it.Case)
-			if err != nil {
-				return nil, nil, fmt.Errorf("用例 %s：%w", it.Case.Key, err)
-			}
-			est = ItemEstimate{Model: it.Model, CaseKey: it.Case.Key, Protocol: it.Protocol, Effort: it.Effort, Priced: true}
-			for _, p := range prompts {
-				one := estimateItem(pricer, history, it, p)
-				est.InputTokens += one.InputTokens
-				est.OutputTokens += one.OutputTokens
-				est.Cost += one.Cost
-				est.FromHistory = one.FromHistory
-				est.Priced = est.Priced && one.Priced
 			}
 			cache[key] = est
 		}

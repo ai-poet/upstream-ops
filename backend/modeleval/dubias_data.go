@@ -1,6 +1,7 @@
 package modeleval
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	lmfpd "github.com/bejix/upstream-ops/backend/modeleval/dubias"
 )
 
@@ -27,8 +29,10 @@ var ErrDubiasDataMissing = errors.New("dubias 参考数据不可用")
 const (
 	dubiasBankFile     = "unified_bank.json"
 	dubiasDetectorFile = "shared_detector.bin"
-	// dubiasMaxDownload 单个文件下载上限，防止异常源写满磁盘。
+	// dubiasMaxDownload 下载总量与解压后长度上限，防止异常源耗尽内存或写满磁盘。
 	dubiasMaxDownload = 256 << 20
+	// dubiasMaxParts detector 分片数量上限，防止异常 bundle 触发大量请求。
+	dubiasMaxParts = 256
 )
 
 // DubiasDataConfig 参考数据来源。数据不打进二进制或镜像（许可未明确），由部署方提供目录或按需下载。
@@ -44,9 +48,12 @@ type DubiasDataConfig struct {
 }
 
 // DubiasLoader 懒加载并缓存 Detector（并发安全；失败不缓存，下次重试）。
+// cfg 在构造后只读，热重载通过替换整个 *DubiasLoader 实例完成，不影响正在进行的加载。
 type DubiasLoader struct {
-	cfg    DubiasDataConfig
-	client *http.Client
+	cfg         DubiasDataConfig
+	client      *http.Client
+	maxDownload int64 // <=0 时使用 dubiasMaxDownload
+	maxParts    int   // <=0 时使用 dubiasMaxParts
 
 	mu  sync.Mutex
 	det *lmfpd.Detector
@@ -55,8 +62,36 @@ type DubiasLoader struct {
 
 // NewDubiasLoader 构造加载器。
 func NewDubiasLoader(cfg DubiasDataConfig) *DubiasLoader {
+	cfg.Dir = strings.TrimSpace(cfg.Dir)
 	cfg.DetectorSHA256 = strings.ToLower(strings.TrimSpace(cfg.DetectorSHA256))
+	if len(cfg.Sources) > 0 {
+		cfg.Sources = append([]string(nil), cfg.Sources...)
+	}
 	return &DubiasLoader{cfg: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
+}
+
+// UpdateDubiasConfig 根据最新配置重建并替换全局 dubias 加载器（热重载安全，新加载器懒加载）。
+func UpdateDubiasConfig(cfg config.ModelEvalConfig) {
+	SetDubiasLoader(NewDubiasLoader(DubiasDataConfig{
+		Dir:            cfg.Dubias.DataDir,
+		AutoDownload:   cfg.Dubias.AutoDownload,
+		Sources:        cfg.Dubias.Sources,
+		DetectorSHA256: cfg.Dubias.DetectorSHA256,
+	}))
+}
+
+func (l *DubiasLoader) downloadLimit() int64 {
+	if l.maxDownload > 0 {
+		return l.maxDownload
+	}
+	return dubiasMaxDownload
+}
+
+func (l *DubiasLoader) partsLimit() int {
+	if l.maxParts > 0 {
+		return l.maxParts
+	}
+	return dubiasMaxParts
 }
 
 // DetectorSHA256 已加载 detector 的 SHA-256（未加载为空）。
@@ -155,7 +190,9 @@ func (l *DubiasLoader) download(ctx context.Context, dir string) error {
 }
 
 func (l *DubiasLoader) downloadFrom(ctx context.Context, src, dir string) error {
-	bundleBytes, err := l.get(ctx, src+"bundle.json")
+	limit := l.downloadLimit()
+	maxParts := l.partsLimit()
+	bundleBytes, err := l.get(ctx, src+"bundle.json", limit)
 	if err != nil {
 		return err
 	}
@@ -170,29 +207,42 @@ func (l *DubiasLoader) downloadFrom(ctx context.Context, src, dir string) error 
 	if !ok || len(file.Parts) == 0 || len(file.SHA256) != 64 {
 		return errors.New("bundle.json 缺少 detector 分片或哈希")
 	}
+	if len(file.Parts) > maxParts {
+		return fmt.Errorf("detector 分片数量 %d 超过上限 %d", len(file.Parts), maxParts)
+	}
 	want := strings.ToLower(file.SHA256)
 	if l.cfg.DetectorSHA256 != "" && want != l.cfg.DetectorSHA256 {
 		return fmt.Errorf("源上的 detector 哈希 %s 与配置的 %s 不一致", want, l.cfg.DetectorSHA256)
 	}
 	var compressed []byte
 	for _, part := range file.Parts {
-		if strings.ContainsAny(part, `/\`) || strings.Contains(part, "..") {
+		if strings.TrimSpace(part) == "" || strings.ContainsAny(part, `/\`) || strings.Contains(part, "..") {
 			return fmt.Errorf("非法分片名 %q", part)
 		}
-		chunk, err := l.get(ctx, src+"chunks/"+part)
+		remaining := limit - int64(len(compressed))
+		if remaining < 0 {
+			return fmt.Errorf("detector 分片累计大小超过上限 %d 字节", limit)
+		}
+		chunk, err := l.get(ctx, src+"chunks/"+part, remaining)
 		if err != nil {
 			return err
 		}
+		if int64(len(compressed))+int64(len(chunk)) > limit {
+			return fmt.Errorf("detector 分片累计大小超过上限 %d 字节", limit)
+		}
 		compressed = append(compressed, chunk...)
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(dubiasMaxDownload))
+	dec, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(dubiasMaxDownload))
 	if err != nil {
 		return err
 	}
-	detector, err := dec.DecodeAll(compressed, nil)
+	detector, err := io.ReadAll(io.LimitReader(dec, limit+1))
 	dec.Close()
 	if err != nil {
 		return fmt.Errorf("解压失败：%v", err)
+	}
+	if int64(len(detector)) > limit {
+		return fmt.Errorf("detector 解压后超过上限 %d 字节", limit)
 	}
 	sum := sha256.Sum256(detector)
 	if got := hex.EncodeToString(sum[:]); got != want {
@@ -208,7 +258,7 @@ func (l *DubiasLoader) downloadFrom(ctx context.Context, src, dir string) error 
 	return writeFileAtomic(filepath.Join(dir, dubiasBankFile), bundleBytes)
 }
 
-func (l *DubiasLoader) get(ctx context.Context, url string) ([]byte, error) {
+func (l *DubiasLoader) get(ctx context.Context, url string, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -221,11 +271,11 @@ func (l *DubiasLoader) get(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("%s HTTP %d", url, resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, dubiasMaxDownload+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > dubiasMaxDownload {
+	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("%s 超过下载上限", url)
 	}
 	return data, nil
@@ -285,9 +335,10 @@ func DubiasStatus() DubiasDataStatus {
 	st.Dir = l.cfg.Dir
 	st.Configured = strings.TrimSpace(l.cfg.Dir) != ""
 	st.AutoDownload = l.cfg.AutoDownload
-	st.Sources = l.cfg.Sources
-	if len(st.Sources) == 0 {
-		st.Sources = lmfpd.DefaultDataURLs
+	if len(l.cfg.Sources) > 0 {
+		st.Sources = append([]string(nil), l.cfg.Sources...)
+	} else {
+		st.Sources = append([]string(nil), lmfpd.DefaultDataURLs...)
 	}
 	st.Present = st.Configured && dubiasDataPresent(l.cfg.Dir)
 	l.mu.Lock()

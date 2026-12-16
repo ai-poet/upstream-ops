@@ -364,14 +364,104 @@ func TestFingerprintPlan_MismatchNotifyDedupe(t *testing.T) {
 	}
 	_ = run
 
-	// 数据缺失：明确报错，不静默通过
+	// 数据缺失：估价仍可用，但真正启动前预检直接报错，不创建运行、不发上游请求（不产生费用）
+	callsBefore := len(env.upstream.snapshot())
+	_, runsBefore, err := env.store.ListRuns(storage.ModelEvalRunQuery{PlanID: infoPlan.ID})
+	must(t, err)
 	SetDubiasLoader(NewDubiasLoader(DubiasDataConfig{Dir: t.TempDir()}))
-	run, results = env.runPlan(t, infoPlan.ID)
-	if results[0].Status != storage.ModelEvalResultError || !strings.Contains(results[0].ErrorMessage, "dubias 参考数据不可用") {
-		t.Fatalf("missing data result=%+v", results[0])
+	infoPlanLoaded, err := env.store.FindPlan(infoPlan.ID)
+	must(t, err)
+	if _, err := env.runner.Prepare(SpecFromPlan(infoPlanLoaded)); err != nil {
+		t.Fatalf("Prepare/estimate should still succeed without dubias data: %v", err)
 	}
-	if run.Status != storage.ModelEvalRunFailed {
-		t.Fatalf("missing data run=%+v", run)
+	if _, err := env.runner.StartPlan(infoPlanLoaded, storage.ModelEvalTriggerManual); !errors.Is(err, ErrDubiasDataMissing) {
+		t.Fatalf("missing data StartPlan err = %v, want ErrDubiasDataMissing", err)
+	}
+	if callsAfter := len(env.upstream.snapshot()); callsAfter != callsBefore {
+		t.Fatalf("preflight failure must not call upstream: before=%d after=%d", callsBefore, callsAfter)
+	}
+	_, runsAfter, err := env.store.ListRuns(storage.ModelEvalRunQuery{PlanID: infoPlan.ID})
+	must(t, err)
+	if runsAfter != runsBefore {
+		t.Fatalf("preflight failure must not create run: before=%d after=%d", runsBefore, runsAfter)
+	}
+	// loader 为 nil 同样在启动前报错
+	SetDubiasLoader(nil)
+	if _, err := env.runner.StartPlan(infoPlanLoaded, storage.ModelEvalTriggerManual); !errors.Is(err, ErrDubiasDataMissing) {
+		t.Fatalf("nil loader StartPlan err = %v, want ErrDubiasDataMissing", err)
+	}
+}
+
+func TestReview_RejectsActiveRun(t *testing.T) {
+	env := newTestEnv(t)
+	pel := env.caseByKey(t, PelicanCaseKey)
+	for _, status := range storage.ModelEvalRunActive {
+		run := &storage.ModelEvalRun{
+			Trigger: storage.ModelEvalTriggerManual, Status: status, GatewayKeyID: env.key.ID,
+		}
+		must(t, env.store.CreateRun(run))
+		res := &storage.ModelEvalResult{
+			RunID: run.ID, CaseID: pel.ID, CaseKey: pel.Key, Model: "test-model", Protocol: ProtocolChat,
+			Status: storage.ModelEvalResultPendingReview, NeedsReview: true,
+		}
+		must(t, env.store.CreateResult(res))
+
+		if _, err := env.runner.Review(res.ID, ReviewInput{Passed: true}, "alice"); !errors.Is(err, storage.ErrReviewConflict) {
+			t.Fatalf("status=%s Review err = %v, want ErrReviewConflict", status, err)
+		}
+		if _, err := env.runner.UndoReview(res.ID); !errors.Is(err, storage.ErrReviewConflict) {
+			t.Fatalf("status=%s UndoReview err = %v, want ErrReviewConflict", status, err)
+		}
+		got, err := env.store.FindResult(res.ID)
+		must(t, err)
+		if got.Status != storage.ModelEvalResultPendingReview {
+			t.Fatalf("status=%s result mutated: %+v", status, got)
+		}
+	}
+}
+
+func TestReview_OlderRunClearsReviewNotifiedWithoutOverwritingNewerState(t *testing.T) {
+	env := newTestEnv(t)
+	pel := env.caseByKey(t, PelicanCaseKey)
+	p := env.plan(t, PlanInput{Name: "html-order", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{pel.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyOnChange})
+
+	env.upstream.set(validPelicanHTML, 50)
+	_, res1 := env.runPlan(t, p.ID)
+	run2, res2 := env.runPlan(t, p.ID)
+	r1, r2 := res1[0], res2[0]
+	if countEvents(env.notifier.events(), storage.EventModelEvalReviewPending) != 1 {
+		t.Fatalf("expected 1 review_pending, got %v", env.notifier.events())
+	}
+
+	// 先复核最新的 run2（通过）：此时 run1 仍待复核，ReviewNotified 应保持 true
+	_, err := env.runner.Review(r2.ID, ReviewInput{Passed: true}, "alice")
+	must(t, err)
+	st, err := env.store.FindSeriesState(r2.SeriesKey)
+	must(t, err)
+	if st == nil || st.LastRunID != run2.ID || st.LastStatus != seriesPass || !st.ReviewNotified {
+		t.Fatalf("after reviewing run2 first: state=%+v", st)
+	}
+	eventsBeforeOld := len(env.notifier.events())
+
+	// 再复核旧的 run1（判为不通过）：序列待复核归零，必须清 ReviewNotified=false，
+	// 但绝不能把最新 run2 的 LastStatus=pass 覆盖成 fail，也不能发 failed 通知
+	_, err = env.runner.Review(r1.ID, ReviewInput{Passed: false}, "alice")
+	must(t, err)
+	st, err = env.store.FindSeriesState(r2.SeriesKey)
+	must(t, err)
+	if st == nil || st.LastRunID != run2.ID || st.LastStatus != seriesPass || st.ReviewNotified {
+		t.Fatalf("after reviewing older run1: state=%+v", st)
+	}
+	if len(env.notifier.events()) != eventsBeforeOld {
+		t.Fatalf("reviewing older run must not emit notifications: %v", env.notifier.events())
+	}
+
+	// 因为 ReviewNotified 已重置，后续 run3 产生新的待复核项时应再次发通知
+	env.runPlan(t, p.ID)
+	if countEvents(env.notifier.events(), storage.EventModelEvalReviewPending) != 2 {
+		t.Fatalf("run3 should notify review_pending again: %v", env.notifier.events())
 	}
 }
 

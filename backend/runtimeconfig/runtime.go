@@ -4,6 +4,8 @@ package runtimeconfig
 import (
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +35,8 @@ type Manager struct {
 	proxyConfig      config.ProxyConfig
 	upstreamConfig   config.UpstreamConfig
 	gatewayConfig    config.GatewayConfig
+	modelEvalConfig  config.ModelEvalConfig
+	modelEvalUpdater func(config.ModelEvalConfig)
 }
 
 type ApplyResult struct {
@@ -115,6 +119,40 @@ func (m *Manager) CurrentGateway() config.GatewayConfig {
 	return m.gatewayConfig
 }
 
+// SetModelEvalConfig 初始化模型测试配置快照，用于热更新时检测变化。
+func (m *Manager) SetModelEvalConfig(cfg config.ModelEvalConfig) {
+	m.mu.Lock()
+	m.modelEvalConfig = cloneModelEvalConfig(cfg)
+	m.mu.Unlock()
+}
+
+// SetModelEvalUpdater 注册模型测试配置热更新回调（仅在 modelEval 配置变化时调用）。
+func (m *Manager) SetModelEvalUpdater(fn func(config.ModelEvalConfig)) {
+	m.mu.Lock()
+	m.modelEvalUpdater = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) CurrentModelEval() config.ModelEvalConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneModelEvalConfig(m.modelEvalConfig)
+}
+
+func cloneModelEvalConfig(cfg config.ModelEvalConfig) config.ModelEvalConfig {
+	if len(cfg.Dubias.Sources) > 0 {
+		cfg.Dubias.Sources = append([]string(nil), cfg.Dubias.Sources...)
+	}
+	return cfg
+}
+
+func sameModelEvalConfig(a, b config.ModelEvalConfig) bool {
+	return strings.TrimSpace(a.Dubias.DataDir) == strings.TrimSpace(b.Dubias.DataDir) &&
+		a.Dubias.AutoDownload == b.Dubias.AutoDownload &&
+		strings.EqualFold(strings.TrimSpace(a.Dubias.DetectorSHA256), strings.TrimSpace(b.Dubias.DetectorSHA256)) &&
+		slices.Equal(a.Dubias.Sources, b.Dubias.Sources)
+}
+
 func (m *Manager) AuthMiddleware() gin.HandlerFunc {
 	whitelist := map[string]struct{}{
 		"/healthz":          {},
@@ -149,6 +187,8 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	gatewaySvc := m.gatewaySvc
 	factory := m.schedulerFactory
 	oldScheduler := m.scheduler
+	prevModelEval := cloneModelEvalConfig(m.modelEvalConfig)
+	modelEvalUpdater := m.modelEvalUpdater
 	m.mu.RUnlock()
 
 	cfg, err := config.LoadFile(path)
@@ -193,6 +233,9 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		return nil, err
 	}
 
+	nextModelEval := cloneModelEvalConfig(cfg.ModelEval)
+	modelEvalChanged := !sameModelEvalConfig(prevModelEval, nextModelEval)
+
 	m.mu.Lock()
 	m.auth = authSvc
 	m.captchaEnabled = cfg.Auth.CaptchaEnabled
@@ -200,13 +243,18 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	m.proxyConfig = cfg.Proxy
 	m.upstreamConfig = cfg.Upstream.WithDefaults()
 	m.gatewayConfig = gwCfg
+	m.modelEvalConfig = nextModelEval
 	m.mu.Unlock()
+
+	if modelEvalUpdater != nil && modelEvalChanged {
+		modelEvalUpdater(cloneModelEvalConfig(nextModelEval))
+	}
 
 	if oldScheduler != nil {
 		oldScheduler.Stop()
 	}
 
-	sections := []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream", "gateway", "pricing"}
+	sections := []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream", "gateway", "pricing", "modelEval"}
 	if m.log != nil {
 		m.log.Info("runtime config applied",
 			"sections", sections,
@@ -216,7 +264,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 
 	return &ApplyResult{
 		AppliedSections: sections,
-		Message:         "app、auth、scheduler、notifications、retention、proxy、upstream、gateway 已立即生效",
+		Message:         "app、auth、scheduler、notifications、retention、proxy、upstream、gateway、pricing、modelEval 已立即生效",
 	}, nil
 }
 

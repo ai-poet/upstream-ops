@@ -287,6 +287,89 @@ func TestEstimateItems_HistoryAndMaxTokens(t *testing.T) {
 	}
 }
 
+type countingHistory struct {
+	data  map[string]*storage.ModelEvalResult
+	calls int
+}
+
+func (c *countingHistory) LastComboUsage(key string) (*storage.ModelEvalResult, error) {
+	c.calls++
+	return c.data[key], nil
+}
+
+func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing.T) {
+	fp := builtinByKey(FingerprintCaseKey)
+	fp.ID = 10
+	spec := RunSpec{
+		GatewayKeyID: 1, Models: []string{"token-m", "req-m"}, CaseIDs: []uint{fp.ID},
+		Protocols: []string{ProtocolChat}, Efforts: []string{"high"}, Repeat: 2,
+	}
+	must(t, spec.Normalize())
+	items, err := Expand(spec, []storage.ModelEvalCase{*fp}, 0)
+	must(t, err)
+
+	pricer := fakePricer{
+		"token-m": {
+			InputPricePerToken:         1e-6,
+			OutputPricePerToken:        1e-5,
+			ReasoningPricePerToken:     2e-5,
+			ReasoningEffortMultipliers: map[string]float64{"high": 1.5},
+			ContextTiers: []pricing.ContextPriceTier{
+				{AboveInputTokens: 1000, InputPricePerToken: 2e-6, OutputPricePerToken: 2e-5, ReasoningPricePerToken: 4e-5},
+			},
+		},
+		"req-m": {
+			BillingMode:     pricing.BillingModePerRequest,
+			PerRequestPrice: 0.05,
+		},
+	}
+
+	// 1) 有历史：指纹用例虽有 3 个挑战，但 LastComboUsage 仅查 1 次，且直接用历史整项 token（不 ×3）
+	tokenKey := ComboKey("token-m", fp.Key, ProtocolChat, "high")
+	reqKey := ComboKey("req-m", fp.Key, ProtocolChat, "high")
+	hist := &countingHistory{data: map[string]*storage.ModelEvalResult{
+		tokenKey: {InputTokens: 900, CacheReadTokens: 300, OutputTokens: 1000, ReasoningTokens: 400},
+		reqKey:   {InputTokens: 300, OutputTokens: 600},
+	}}
+	est, per, err := EstimateItems(pricer, hist, items)
+	must(t, err)
+	if hist.calls != 2 {
+		t.Fatalf("LastComboUsage calls = %d, want 2 (once per combo, not per prompt)", hist.calls)
+	}
+	// token-m: total input = 1200 > 1000 (命中 ContextTier: in=2e-6, out=2e-5, reasoning=4e-5),
+	// textOut = 600, reasoning = 400, high multiplier = 1.5
+	wantToken := (1200*2e-6 + 600*2e-5 + 400*4e-5) * 1.5
+	if !closeTo(per[0], wantToken) || !closeTo(per[1], wantToken) {
+		t.Fatalf("token-m per = %v, want %v", per[:2], wantToken)
+	}
+	// req-m: 按次计费模型指纹 3 个挑战 = 3 * 0.05 = 0.15
+	wantReq := 0.15
+	if !closeTo(per[2], wantReq) || !closeTo(per[3], wantReq) {
+		t.Fatalf("req-m per = %v, want %v", per[2:4], wantReq)
+	}
+	if est.FromHistory != 4 {
+		t.Fatalf("from_history = %d, want 4", est.FromHistory)
+	}
+	// Groups 的输入 token 不应被 ×3 重复放大（repeat=2 → 1200 * 2 = 2400）
+	if est.Groups[0].InputTokens != 2400 || est.Groups[0].OutputTokens != 2000 {
+		t.Fatalf("group[0] tokens = in:%d out:%d, want 2400/2000", est.Groups[0].InputTokens, est.Groups[0].OutputTokens)
+	}
+
+	// 2) 无历史：遍历 3 个挑战逐个粗估并累加（per-request 同样 3 * 0.05 = 0.15）
+	estNoHist, perNoHist, err := EstimateItems(pricer, nil, items)
+	must(t, err)
+	if estNoHist.FromHistory != 0 {
+		t.Fatalf("no history from_history = %d", estNoHist.FromHistory)
+	}
+	if !closeTo(perNoHist[2], 0.15) {
+		t.Fatalf("no history req-m = %v, want 0.15", perNoHist[2])
+	}
+	// token-m 无历史：每个挑战输出按 fp.MaxOutputTokens(16384)，3 个挑战共 3 * 16384 = 49152
+	if estNoHist.Groups[0].OutputTokens != 2*3*fp.MaxOutputTokens {
+		t.Fatalf("no history token-m output = %d, want %d", estNoHist.Groups[0].OutputTokens, 2*3*fp.MaxOutputTokens)
+	}
+}
+
 func closeTo(a, b float64) bool {
 	d := a - b
 	return d < 1e-12 && d > -1e-12
@@ -315,6 +398,19 @@ func TestBudgetHelpers(t *testing.T) {
 	}
 	if s, cut := truncateBytes("中文字", 4); s != "中" || !cut {
 		t.Fatalf("truncate = %q", s)
+	}
+	saveErr := errors.New("db write error")
+	if st, msg := applyResultSaveFailure(storage.ModelEvalRunSucceeded, "", 2, saveErr); st != storage.ModelEvalRunFailed || !strings.Contains(msg, "2 条结果写入失败") {
+		t.Fatalf("applyResultSaveFailure succeeded = %s %q", st, msg)
+	}
+	if st, msg := applyResultSaveFailure(storage.ModelEvalRunPartial, "", 1, saveErr); st != storage.ModelEvalRunFailed || !strings.Contains(msg, "1 条结果写入失败") {
+		t.Fatalf("applyResultSaveFailure partial = %s %q", st, msg)
+	}
+	if st, msg := applyResultSaveFailure(storage.ModelEvalRunCanceled, "服务停止，运行中断", 1, saveErr); st != storage.ModelEvalRunCanceled || !strings.Contains(msg, "服务停止") || !strings.Contains(msg, "1 条结果写入失败") {
+		t.Fatalf("applyResultSaveFailure canceled = %s %q", st, msg)
+	}
+	if st, msg := applyResultSaveFailure(storage.ModelEvalRunBudgetExceeded, "已达上限", 1, saveErr); st != storage.ModelEvalRunBudgetExceeded || !strings.Contains(msg, "已达上限") || !strings.Contains(msg, "1 条结果写入失败") {
+		t.Fatalf("applyResultSaveFailure budget = %s %q", st, msg)
 	}
 }
 

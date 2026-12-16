@@ -194,13 +194,10 @@ func main() {
 		Log:      log,
 	})
 	modelEvalScheduler := modeleval.NewScheduler(modelEvals, modelEvalRunner, log)
-	// dubias 指纹参考数据：懒加载，首次运行指纹用例时读取目录或按需下载
-	modeleval.SetDubiasLoader(modeleval.NewDubiasLoader(modeleval.DubiasDataConfig{
-		Dir:            cfg.ModelEval.Dubias.DataDir,
-		AutoDownload:   cfg.ModelEval.Dubias.AutoDownload,
-		Sources:        cfg.ModelEval.Dubias.Sources,
-		DetectorSHA256: cfg.ModelEval.Dubias.DetectorSHA256,
-	}))
+	// dubias 指纹参考数据：懒加载，首次运行指纹用例时读取目录或按需下载；支持 runtimeconfig 热更新替换加载器
+	modeleval.UpdateDubiasConfig(cfg.ModelEval)
+	runtimeMgr.SetModelEvalConfig(cfg.ModelEval)
+	runtimeMgr.SetModelEvalUpdater(modeleval.UpdateDubiasConfig)
 
 	// 仅在嵌入了真实前端产物时挂载静态 handler。
 	// 本地 `go run` 跑出来的二进制 dist 是空占位，此时由 vite dev server 接管 :3010。

@@ -52,12 +52,12 @@ type ModelEvalCase struct {
 	Builtin bool   `gorm:"not null" json:"builtin"`
 	Version int    `gorm:"not null;default:1" json:"version"`
 	// Prompt 题目原文；PromptSHA256 为其 UTF-8 字节的 SHA-256，运行前校验。
-	Prompt       string `gorm:"type:text;not null" json:"prompt"`
+	Prompt       string `gorm:"type:mediumtext;not null" json:"prompt"`
 	PromptSHA256 string `gorm:"size:64;not null;default:''" json:"prompt_sha256"`
-	SystemPrompt string `gorm:"type:text" json:"system_prompt"`
+	SystemPrompt string `gorm:"type:mediumtext" json:"system_prompt"`
 	// JudgeType：regex | manual | html | fingerprint；JudgeConfig 为判定器 JSON 配置。
 	JudgeType       string    `gorm:"size:32;not null" json:"judge_type"`
-	JudgeConfig     string    `gorm:"type:text" json:"judge_config"`
+	JudgeConfig     string    `gorm:"type:mediumtext" json:"judge_config"`
 	MaxOutputTokens int       `gorm:"not null;default:0" json:"max_output_tokens"`
 	Temperature     *float64  `json:"temperature,omitempty"`
 	Stream          bool      `gorm:"not null" json:"stream"`
@@ -77,10 +77,10 @@ type ModelEvalPlan struct {
 	// 分组由网关密钥决定；GatewayGroupID 为保存时的快照，仅用于展示与校验。
 	GatewayKeyID   uint   `gorm:"not null;index" json:"gateway_key_id"`
 	GatewayGroupID uint   `gorm:"not null;default:0" json:"gateway_group_id"`
-	ModelsJSON     string `gorm:"type:text" json:"-"`
-	CaseIDsJSON    string `gorm:"type:text" json:"-"`
-	ProtocolsJSON  string `gorm:"type:text" json:"-"`
-	EffortsJSON    string `gorm:"type:text" json:"-"`
+	ModelsJSON     string `gorm:"type:mediumtext" json:"-"`
+	CaseIDsJSON    string `gorm:"type:mediumtext" json:"-"`
+	ProtocolsJSON  string `gorm:"type:mediumtext" json:"-"`
+	EffortsJSON    string `gorm:"type:mediumtext" json:"-"`
 	Repeat         int    `gorm:"not null;default:1" json:"repeat"`
 	Concurrency    int    `gorm:"not null;default:2" json:"concurrency"`
 	TimeoutSec     int    `gorm:"not null;default:300" json:"timeout_sec"`
@@ -98,7 +98,7 @@ type ModelEvalPlan struct {
 	// ConsecutiveFailLimit 连续失败多少次自动停用（0 = 不停用）；ConsecutiveFails 当前连续失败次数。
 	ConsecutiveFailLimit int `gorm:"not null;default:0" json:"consecutive_fail_limit"`
 	// FingerprintExpectJSON 指纹用例的期望模型族（JSON 数组，空 = 只记录）；FingerprintTopK 期望命中前 K 名（0 = 只看 Top-1）。
-	FingerprintExpectJSON string    `gorm:"type:text" json:"-"`
+	FingerprintExpectJSON string    `gorm:"type:mediumtext" json:"-"`
 	FingerprintTopK       int       `gorm:"not null;default:0" json:"fingerprint_top_k"`
 	ConsecutiveFails      int       `gorm:"not null;default:0" json:"consecutive_fails"`
 	DisabledReason        string    `gorm:"size:512;not null;default:''" json:"disabled_reason"`
@@ -118,7 +118,7 @@ type ModelEvalRun struct {
 	GatewayKeyID   uint   `gorm:"not null;default:0" json:"gateway_key_id"`
 	GatewayGroupID uint   `gorm:"not null;default:0" json:"gateway_group_id"`
 	// ConfigSnapshot 运行时的组合配置 JSON（模型 / 用例 / 协议 / 强度 / 重复 / 上限）。
-	ConfigSnapshot  string     `gorm:"type:text" json:"config_snapshot"`
+	ConfigSnapshot  string     `gorm:"type:mediumtext" json:"config_snapshot"`
 	Total           int        `gorm:"not null;default:0" json:"total"`
 	Done            int        `gorm:"not null;default:0" json:"done"`
 	Passed          int        `gorm:"not null;default:0" json:"passed"`
@@ -135,7 +135,7 @@ type ModelEvalRun struct {
 	MaxCost         float64    `gorm:"not null;default:0" json:"max_cost"`
 	TotalCost       float64    `gorm:"not null;default:0" json:"total_cost"`
 	ActualCost      float64    `gorm:"not null;default:0" json:"actual_cost"`
-	Error           string     `gorm:"type:text" json:"error,omitempty"`
+	Error           string     `gorm:"type:mediumtext" json:"error,omitempty"`
 	CancelRequested bool       `gorm:"not null" json:"cancel_requested"`
 	HeartbeatAt     *time.Time `json:"heartbeat_at,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
@@ -166,17 +166,17 @@ type ModelEvalResult struct {
 	ComboKey        string  `gorm:"size:64;not null;default:'';index" json:"combo_key"`
 	RequestID       string  `gorm:"size:64;not null;default:'';index" json:"request_id"`
 	Status          string  `gorm:"size:24;not null;index" json:"status"`
-	Verdict         string  `gorm:"type:text" json:"verdict,omitempty"`
-	Warning         string  `gorm:"type:text" json:"warning,omitempty"`
-	OutputText      string  `gorm:"type:text" json:"output_text,omitempty"`
-	ReasoningText   string  `gorm:"type:text" json:"reasoning_text,omitempty"`
-	RawOutput       string  `gorm:"type:text" json:"raw_output,omitempty"`
+	Verdict         string  `gorm:"type:mediumtext" json:"verdict,omitempty"`
+	Warning         string  `gorm:"type:mediumtext" json:"warning,omitempty"`
+	OutputText      string  `gorm:"type:mediumtext" json:"output_text,omitempty"`
+	ReasoningText   string  `gorm:"type:mediumtext" json:"reasoning_text,omitempty"`
+	RawOutput       string  `gorm:"type:mediumtext" json:"raw_output,omitempty"`
 	OutputTruncated bool    `gorm:"not null" json:"output_truncated"`
 	OutputSHA256    string  `gorm:"size:64;not null;default:''" json:"output_sha256"`
 	FinishReason    string  `gorm:"size:64;not null;default:''" json:"finish_reason"`
 	HTTPStatus      int     `gorm:"not null;default:0" json:"http_status"`
 	ErrorType       string  `gorm:"size:32;not null;default:''" json:"error_type,omitempty"`
-	ErrorMessage    string  `gorm:"type:text" json:"error_message,omitempty"`
+	ErrorMessage    string  `gorm:"type:mediumtext" json:"error_message,omitempty"`
 	InputTokens     int     `gorm:"not null;default:0" json:"input_tokens"`
 	OutputTokens    int     `gorm:"not null;default:0" json:"output_tokens"`
 	ReasoningTokens int     `gorm:"not null;default:0" json:"reasoning_tokens"`
@@ -205,7 +205,7 @@ type ModelEvalResult struct {
 	NeedsReview  bool       `gorm:"not null;default:false;index" json:"needs_review"`
 	ReviewPassed *bool      `json:"review_passed,omitempty"`
 	ReviewScore  *int       `json:"review_score,omitempty"`
-	ReviewNote   string     `gorm:"type:text" json:"review_note,omitempty"`
+	ReviewNote   string     `gorm:"type:mediumtext" json:"review_note,omitempty"`
 	ReviewedBy   string     `gorm:"size:128;not null;default:''" json:"reviewed_by,omitempty"`
 	ReviewedAt   *time.Time `json:"reviewed_at,omitempty"`
 	// FingerprintTop1 指纹 Top-1 模型（概览与通知用；完整排名在 Verdict.detail）。
@@ -384,6 +384,38 @@ func (r *ModelEvals) UpdatePlanFields(id uint, fields map[string]any) error {
 // CreateRun 新建运行。
 func (r *ModelEvals) CreateRun(item *ModelEvalRun) error { return r.db.Create(item).Error }
 
+// CreateRunIfPlanIdle 事务内确保同一计划没有未结束运行后再创建 run；成功返回 true。
+func (r *ModelEvals) CreateRunIfPlanIdle(run *ModelEvalRun) (bool, error) {
+	if run.PlanID == nil {
+		if err := r.db.Create(run).Error; err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	var created bool
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() != "sqlite" {
+			var plan ModelEvalPlan
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&plan, *run.PlanID).Error; err != nil {
+				return err
+			}
+		}
+		var n int64
+		if err := tx.Model(&ModelEvalRun{}).Where("plan_id = ? AND status IN ?", *run.PlanID, ModelEvalRunActive).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		if err := tx.Create(run).Error; err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	return created, err
+}
+
 // SaveRun 保存运行。
 func (r *ModelEvals) SaveRun(item *ModelEvalRun) error { return r.db.Save(item).Error }
 
@@ -472,7 +504,7 @@ func (r *ModelEvals) FailStaleRuns(heartbeatBefore, now time.Time) (int64, error
 	return res.RowsAffected, res.Error
 }
 
-// DeleteRunsBefore 删除 before 之前创建且已结束的运行及其结果。
+// DeleteRunsBefore 删除 before 之前创建且已结束的运行及其结果，并重置已无待复核项的序列通知去重标记。
 func (r *ModelEvals) DeleteRunsBefore(before time.Time) (int64, error) {
 	var deleted int64
 	err := r.db.Transaction(func(tx *gorm.DB) error {
@@ -482,9 +514,61 @@ func (r *ModelEvals) DeleteRunsBefore(before time.Time) (int64, error) {
 		}
 		res := tx.Where("created_at < ? AND status NOT IN ?", before, ModelEvalRunActive).Delete(&ModelEvalRun{})
 		deleted = res.RowsAffected
-		return res.Error
+		if res.Error != nil {
+			return res.Error
+		}
+		if deleted > 0 {
+			if err := clearStaleReviewNotifiedTx(tx); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return deleted, err
+}
+
+// clearStaleReviewNotifiedTx 重置所有 review_notified=true 但已无 pending_review 结果的序列状态。
+func clearStaleReviewNotifiedTx(tx *gorm.DB) error {
+	var notifiedKeys []string
+	if err := tx.Model(&ModelEvalSeriesState{}).
+		Where("review_notified = ?", true).
+		Pluck("series_key", &notifiedKeys).Error; err != nil {
+		return err
+	}
+	if len(notifiedKeys) == 0 {
+		return nil
+	}
+	const batchSize = 200
+	now := time.Now()
+	for start := 0; start < len(notifiedKeys); start += batchSize {
+		end := min(start+batchSize, len(notifiedKeys))
+		batch := notifiedKeys[start:end]
+		var stillPending []string
+		if err := tx.Model(&ModelEvalResult{}).
+			Distinct("series_key").
+			Where("series_key IN ? AND status = ?", batch, ModelEvalResultPendingReview).
+			Pluck("series_key", &stillPending).Error; err != nil {
+			return err
+		}
+		pendingSet := make(map[string]struct{}, len(stillPending))
+		for _, k := range stillPending {
+			pendingSet[k] = struct{}{}
+		}
+		toClear := make([]string, 0, len(batch))
+		for _, k := range batch {
+			if _, ok := pendingSet[k]; !ok {
+				toClear = append(toClear, k)
+			}
+		}
+		if len(toClear) > 0 {
+			if err := tx.Model(&ModelEvalSeriesState{}).
+				Where("series_key IN ? AND review_notified = ?", toClear, true).
+				Updates(map[string]any{"review_notified": false, "updated_at": now}).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ---------- 结果 ----------
@@ -699,6 +783,28 @@ func (r *ModelEvals) CountPendingInSeries(seriesKey string) (int64, error) {
 	var n int64
 	err := r.db.Model(&ModelEvalResult{}).Where("series_key = ? AND status = ?", seriesKey, ModelEvalResultPendingReview).Count(&n).Error
 	return n, err
+}
+
+// ClearReviewNotifiedIfNoPending 当序列已无 pending_review 结果时仅重置 review_notified，
+// 不覆盖序列其它状态字段（用于旧运行复核清空待复核队列时恢复后续通知）。
+func (r *ModelEvals) ClearReviewNotifiedIfNoPending(seriesKey string) error {
+	if seriesKey == "" {
+		return nil
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var n int64
+		if err := tx.Model(&ModelEvalResult{}).
+			Where("series_key = ? AND status = ?", seriesKey, ModelEvalResultPendingReview).
+			Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		return tx.Model(&ModelEvalSeriesState{}).
+			Where("series_key = ? AND review_notified = ?", seriesKey, true).
+			Updates(map[string]any{"review_notified": false, "updated_at": time.Now()}).Error
+	})
 }
 
 // RecountRun 按结果重算运行计数（复核改变状态后）。
