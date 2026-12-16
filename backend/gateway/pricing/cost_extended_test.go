@@ -324,3 +324,101 @@ func TestCatalog_LiteLLMReasoningFieldAndFillMissing(t *testing.T) {
 		t.Fatalf("fillMissingPricing must keep primary = %+v", merged2)
 	}
 }
+
+func TestCalculateCost_CompleteUnitPriceSnapshots(t *testing.T) {
+	// 1. 独立推理价 + 图片输出专属价 + Anthropic 1h 缓存 + 长上下文 + priority(x2) + effort(x1.5)
+	pAnthropic := ModelPricing{
+		InputPricePerToken:           1e-6,
+		OutputPricePerToken:          2e-6,
+		ReasoningPricePerToken:       5e-6,
+		ImageOutputPricePerToken:     12e-6,
+		CacheReadPricePerToken:       0.1e-6,
+		CacheCreationPricePerToken:   1.25e-6,
+		CacheCreation1hPricePerToken: 2.5e-6,
+		LongContextInputThreshold:    1000,
+		LongContextInputMultiplier:   2,
+		LongContextOutputMultiplier:  1.5,
+		ReasoningEffortMultipliers:   map[string]float64{"high": 1.5},
+	}
+	tokA := UsageTokens{
+		InputTokens:           1200,
+		OutputTokens:          600, // 200 image + 150 text + 250 reasoning
+		ImageOutputTokens:     200,
+		ReasoningTokens:       250,
+		CacheReadTokens:       300,
+		CacheCreationTokens:   500,
+		CacheCreation5mTokens: 200,
+		CacheCreation1hTokens: 300,
+	}
+	cA := CalculateCostWithBillingInput(pAnthropic, tokA, 1, 2, "priority", BillingInput{ReasoningEffort: "high"})
+	// longContext: in/cache x2, out/reasoning x1.5; priority (no dedicated): tierMultiplier=2
+	if !closePrice(cA.InputPrice, 1e-6*2*2) ||
+		!closePrice(cA.OutputPrice, 2e-6*1.5*2) ||
+		!closePrice(cA.ReasoningPrice, 5e-6*1.5*2) ||
+		!closePrice(cA.ImageOutputPrice, 12e-6*2) ||
+		!closePrice(cA.CacheReadPrice, 0.1e-6*2*2) ||
+		!closePrice(cA.CacheCreationPrice, 1.25e-6*2*2) ||
+		!closePrice(cA.CacheCreation1hPrice, 2.5e-6*2*2) ||
+		cA.CacheCreation12hPrice != 0 {
+		t.Fatalf("anthropic snapshots = %+v", cA)
+	}
+	// 仅靠快照字段 + token 计数 + effort 倍率即可完全还原 TotalCost
+	reconstructedA := (float64(tokA.InputTokens)*cA.InputPrice +
+		float64(150)*cA.OutputPrice +
+		float64(250)*cA.ReasoningPrice +
+		float64(tokA.ImageOutputTokens)*cA.ImageOutputPrice +
+		float64(tokA.CacheReadTokens)*cA.CacheReadPrice +
+		float64(tokA.CacheCreation5mTokens)*cA.CacheCreationPrice +
+		float64(tokA.CacheCreation1hTokens)*cA.CacheCreation1hPrice) * cA.ReasoningEffortMultiplier
+	if !closePrice(reconstructedA, cA.TotalCost) {
+		t.Fatalf("reconstructed = %v, TotalCost = %v", reconstructedA, cA.TotalCost)
+	}
+
+	// 2. OpenAI 12h 缓存写入（显式 12h 价）+ 图片输出无专属价回退输出价 + 推理价等于输出价（ReasoningPrice 应为 0）
+	pOpenAI := ModelPricing{
+		InputPricePerToken:            1e-6,
+		OutputPricePerToken:           4e-6,
+		ReasoningPricePerToken:        4e-6, // 与输出价相等 → 不单独拆计
+		CacheCreationPricePerToken:    1.5e-6,
+		CacheCreation12hPricePerToken: 3e-6,
+	}
+	tokO := UsageTokens{
+		InputTokens:            100,
+		OutputTokens:           300, // 100 image + 200 text (50 reasoning)
+		ImageOutputTokens:      100,
+		ReasoningTokens:        50,
+		CacheCreationTokens:    500,
+		CacheCreation30mTokens: 200,
+		CacheCreation12hTokens: 300,
+	}
+	cO := CalculateCostWithServiceTier(pOpenAI, tokO, 1, 1, "flex")
+	if cO.ReasoningPrice != 0 ||
+		!closePrice(cO.ImageOutputPrice, 4e-6*0.5) ||
+		cO.CacheCreation1hPrice != 0 ||
+		!closePrice(cO.CacheCreation12hPrice, 3e-6*0.5) ||
+		!closePrice(cO.CacheCreationPrice, 1.5e-6*0.5) {
+		t.Fatalf("openai 12h snapshots = %+v", cO)
+	}
+
+	// 3. OpenAI 12h 桶生效但未配 12h 专属价：回退普通缓存写入价（含 tierMultiplier）
+	pOpenAIFallback := ModelPricing{
+		InputPricePerToken:         1e-6,
+		OutputPricePerToken:        4e-6,
+		CacheCreationPricePerToken: 1.5e-6,
+	}
+	cOF := CalculateCostWithServiceTier(pOpenAIFallback, UsageTokens{
+		CacheCreationTokens:    500,
+		CacheCreation30mTokens: 200,
+		CacheCreation12hTokens: 300,
+	}, 1, 1, "priority")
+	if cOF.ReasoningPrice != 0 || cOF.ImageOutputPrice != 0 || cOF.CacheCreation1hPrice != 0 ||
+		!closePrice(cOF.CacheCreation12hPrice, 1.5e-6*2) {
+		t.Fatalf("openai 12h fallback snapshots = %+v", cOF)
+	}
+
+	// 4. 普通文本请求（无推理 token / 无图 / 无 1h/12h 缓存）：4 个扩展单价快照均为 0
+	cPlain := CalculateCost(pAnthropic, UsageTokens{InputTokens: 100, OutputTokens: 50}, 1, 1)
+	if cPlain.ReasoningPrice != 0 || cPlain.ImageOutputPrice != 0 || cPlain.CacheCreation1hPrice != 0 || cPlain.CacheCreation12hPrice != 0 {
+		t.Fatalf("plain request should zero unused snapshots: %+v", cPlain)
+	}
+}

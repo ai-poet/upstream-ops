@@ -55,11 +55,19 @@ type CostBreakdown struct {
 	TotalCost         float64
 	ActualCost        float64
 	BillingMode       string
-	// 实际生效的 token 单价（已含长上下文分档与 service tier；不含账号计费倍率）
+	// 实际生效的 token 单价（USD/token，已含长上下文分档与 service tier；不含账号计费倍率与推理等级倍率）
 	InputPrice         float64
 	OutputPrice        float64
 	CacheReadPrice     float64
 	CacheCreationPrice float64
+	// ReasoningPrice 独立推理单价；仅在推理 token 实际按独立单价计费（>0 且与输出价不同）时记录，否则为 0（按输出价计或无推理 token）。
+	ReasoningPrice float64
+	// ImageOutputPrice 图片输出 token 的实际生效单价（专属图片输出价或回退输出价，含 service tier）；无图片输出 token 时为 0。
+	ImageOutputPrice float64
+	// CacheCreation1hPrice Anthropic 1h 缓存写入桶生效时的实际单价（已含长上下文与 service tier）；未走 1h 桶时为 0。
+	CacheCreation1hPrice float64
+	// CacheCreation12hPrice OpenAI 12h 缓存写入桶生效时的实际单价（12h 价或回退普通缓存写入价，已含长上下文与 service tier）；未走 12h 桶时为 0。
+	CacheCreation12hPrice float64
 	// ReasoningEffortMultiplier 按推理等级应用的整单倍率（未配置为 1）
 	ReasoningEffortMultiplier float64
 }
@@ -200,16 +208,24 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 	out := float64(textOutputTokens) * outPrice
 	// 推理单价与输出价不同（含输出价为 0 但推理价 > 0 的情形）时，从文本输出中拆出推理 token 单独计价；
 	// 下方统一乘以 tierMultiplier * effortMultiplier。
+	effectiveReasoningPrice := 0.0
 	if reasoningPrice > 0 && tokens.ReasoningTokens > 0 && reasoningPrice != outPrice {
 		reasoning := min(tokens.ReasoningTokens, textOutputTokens)
 		out = float64(textOutputTokens-reasoning)*outPrice + float64(reasoning)*reasoningPrice
+		if reasoning > 0 {
+			effectiveReasoningPrice = reasoningPrice * tierMultiplier
+		}
 	}
 	imgPrice := p.ImageOutputPricePerToken
 	if imgPrice <= 0 {
 		imgPrice = outPrice
 	}
 	img := float64(imageOutputTokens) * imgPrice
-	cc := cacheCreationCost(tokens, cacheCreatePrice, p.CacheCreation1hPricePerToken, p.CacheCreation12hPricePerToken, cacheMultiplier)
+	effectiveImageOutputPrice := 0.0
+	if imageOutputTokens > 0 {
+		effectiveImageOutputPrice = imgPrice * tierMultiplier
+	}
+	cc, eff1h, eff12h := cacheCreationCostWithPrices(tokens, cacheCreatePrice, p.CacheCreation1hPricePerToken, p.CacheCreation12hPricePerToken, cacheMultiplier)
 	cr := float64(tokens.CacheReadTokens) * cacheReadPrice
 	scale := tierMultiplier * effortMultiplier
 	in *= scale
@@ -231,6 +247,10 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 		OutputPrice:               outPrice * tierMultiplier,
 		CacheReadPrice:            cacheReadPrice * tierMultiplier,
 		CacheCreationPrice:        cacheCreatePrice * cacheMultiplier * tierMultiplier,
+		ReasoningPrice:            effectiveReasoningPrice,
+		ImageOutputPrice:          effectiveImageOutputPrice,
+		CacheCreation1hPrice:      eff1h * tierMultiplier,
+		CacheCreation12hPrice:     eff12h * tierMultiplier,
 		ReasoningEffortMultiplier: effortMultiplier,
 	}
 }
@@ -444,16 +464,17 @@ func normalizeVideoDuration(seconds int) int {
 	return seconds
 }
 
-// cacheCreationCost 缓存写入费用：OpenAI 30m/12h 拆分（两桶互斥且合计等于总写入）优先，
-// 其次 Anthropic 5m/1h（显式正数 1h 价即使低于普通写入价也采用），最后按总写入 × 普通写入价。
-func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplier float64) float64 {
+// cacheCreationCostWithPrices 缓存写入费用与生效的 1h / 12h 单价（未乘 tierMultiplier / effortMultiplier）：
+// OpenAI 30m/12h 拆分（两桶互斥且合计等于总写入）优先，其次 Anthropic 5m/1h（显式正数 1h 价即使低于普通写入价也采用），
+// 最后按总写入 × 普通写入价。未命中对应 TTL 分桶时对应生效单价返回 0。
+func cacheCreationCostWithPrices(tokens UsageTokens, price5m, price1h, price12h, multiplier float64) (cost, eff1h, eff12h float64) {
 	if a, b := tokens.CacheCreation30mTokens, tokens.CacheCreation12hTokens; tokens.CacheCreationTokens > 0 &&
 		a >= 0 && b >= 0 && a+b == tokens.CacheCreationTokens && b > 0 {
 		long := price5m
 		if price12h > 0 {
 			long = price12h
 		}
-		return (float64(a)*price5m + float64(b)*long) * multiplier
+		return (float64(a)*price5m + float64(b)*long) * multiplier, 0, long * multiplier
 	}
 	if price1h > 0 && tokens.CacheCreation1hTokens > 0 {
 		total := tokens.CacheCreationTokens
@@ -469,7 +490,12 @@ func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplie
 			tokens1h = min(tokens.CacheCreation1hTokens, total)
 			tokens5m = total - tokens1h
 		}
-		return (float64(tokens5m)*price5m + float64(tokens1h)*price1h) * multiplier
+		return (float64(tokens5m)*price5m + float64(tokens1h)*price1h) * multiplier, price1h * multiplier, 0
 	}
-	return float64(tokens.CacheCreationTokens) * price5m * multiplier
+	return float64(tokens.CacheCreationTokens) * price5m * multiplier, 0, 0
+}
+
+func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplier float64) float64 {
+	cost, _, _ := cacheCreationCostWithPrices(tokens, price5m, price1h, price12h, multiplier)
+	return cost
 }

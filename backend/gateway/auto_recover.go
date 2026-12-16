@@ -133,11 +133,20 @@ func (s *Service) firstUpstreamModel(ctx context.Context, group *storage.Gateway
 	ch := target.Channel
 	if ch == nil {
 		// 直连渠道：用 provider base 拉
-		ch = &storage.Channel{SiteURL: target.BaseURL}
+		ch = &storage.Channel{
+			SiteURL:      target.BaseURL,
+			ProxyEnabled: target.Provider != nil && target.Provider.ProxyEnabled,
+		}
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	models, err := s.fetchUpstreamModels(fetchCtx, ch, target.APIKey, s.resolveAdminUserAgent(group, &route))
+	models, err := s.fetchUpstreamModelsForProtocol(
+		fetchCtx,
+		ch,
+		target.APIKey,
+		s.resolveAdminUserAgent(group, &route),
+		routeUpstreamProtocol(&route, target.Provider),
+	)
 	if err != nil {
 		if s.Log != nil {
 			s.Log.Info("gateway auto-disabled route: list upstream models failed", "route_id", route.ID, "err", err)

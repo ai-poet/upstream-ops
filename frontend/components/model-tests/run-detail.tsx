@@ -1,6 +1,6 @@
 "use client"
 
-import { Fragment, useCallback, useEffect, useState } from "react"
+import { Fragment, useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { ChevronDown, ChevronRight, Copy, Square } from "lucide-react"
 import { apiFetch } from "@/lib/api"
@@ -70,7 +70,18 @@ export function ResultDetail({ id, onReviewed }: { id: number; onReviewed?: (r: 
   const [item, setItem] = useState<ModelEvalResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
-    apiFetch<ModelEvalResult>(`/model-evals/results/${id}`).then(setItem).catch((e) => setError(errorMessage(e)))
+    const ctrl = new AbortController()
+    setItem(null)
+    setError(null)
+    apiFetch<ModelEvalResult>(`/model-evals/results/${id}`, { signal: ctrl.signal })
+      .then((res) => {
+        if (ctrl.signal.aborted) return
+        setItem(res)
+      })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) setError(errorMessage(e))
+      })
+    return () => ctrl.abort()
   }, [id])
   if (error) return <p className="text-xs text-danger">{error}</p>
   if (!item) return <p className="text-xs text-muted-foreground">{"加载中…"}</p>
@@ -146,42 +157,58 @@ export function RunDetail({ runID, onOpenChange, onChanged }: RunDetailProps) {
   const [results, setResults] = useState<ModelEvalResult[]>([])
   const [expanded, setExpanded] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const reqSeqRef = useRef(0)
+  const activeRunIDRef = useRef<number | null>(runID)
+  activeRunIDRef.current = runID
+  const onChangedRef = useRef(onChanged)
+  onChangedRef.current = onChanged
 
-  const load = useCallback(async (id: number) => {
+  const load = useCallback(async (id: number, signal: AbortSignal) => {
     const [r, list] = await Promise.all([
-      apiFetch<ModelEvalRun>(`/model-evals/runs/${id}`),
-      apiFetch<{ items: ModelEvalResult[] }>(`/model-evals/runs/${id}/results`),
+      apiFetch<ModelEvalRun>(`/model-evals/runs/${id}`, { signal }),
+      apiFetch<{ items: ModelEvalResult[] }>(`/model-evals/runs/${id}/results`, { signal }),
     ])
-    setRun(r)
-    setResults(list.items ?? [])
-    return r
+    return { run: r, results: list.items ?? [] }
   }, [])
 
   useEffect(() => {
-    if (runID == null) return
+    const seq = ++reqSeqRef.current
+    if (runID == null) {
+      setRun(null)
+      setResults([])
+      setExpanded(null)
+      setError(null)
+      return
+    }
     setRun(null)
     setResults([])
     setExpanded(null)
     setError(null)
     const ctrl = new AbortController()
-    load(runID)
-      .then((r) => {
-        if (!isRunActive(r.status) || ctrl.signal.aborted) return
+    const isStale = () =>
+      ctrl.signal.aborted || reqSeqRef.current !== seq || activeRunIDRef.current !== runID
+    load(runID, ctrl.signal)
+      .then(({ run: r, results: items }) => {
+        if (isStale()) return
+        setRun(r)
+        setResults(items)
+        if (!isRunActive(r.status)) return
         return streamRunEvents(
           runID,
           (ev) => {
+            if (isStale()) return
             setRun(ev.run)
             setResults((prev) => mergeResults(prev, ev.results))
-            if (ev.type === "done") onChanged?.()
+            if (ev.type === "done") onChangedRef.current?.()
           },
           ctrl.signal,
         )
       })
       .catch((e) => {
-        if (!ctrl.signal.aborted) setError(errorMessage(e))
+        if (!isStale()) setError(errorMessage(e))
       })
     return () => ctrl.abort()
-  }, [runID, load, onChanged])
+  }, [runID, load])
 
   const cancel = async () => {
     if (!run) return
@@ -284,9 +311,17 @@ export function RunDetail({ runID, onOpenChange, onChanged }: RunDetailProps) {
                         <ResultDetail
                           id={r.id}
                           onReviewed={(updated) => {
+                            const targetRunID = run?.id ?? r.run_id
+                            if (activeRunIDRef.current !== targetRunID) return
                             setResults((prev) => prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)))
-                            if (run) apiFetch<ModelEvalRun>(`/model-evals/runs/${run.id}`).then(setRun).catch(() => {})
-                            onChanged?.()
+                            apiFetch<ModelEvalRun>(`/model-evals/runs/${targetRunID}`)
+                              .then((fresh) => {
+                                if (activeRunIDRef.current === targetRunID) {
+                                  setRun((cur) => (cur?.id === fresh.id ? fresh : cur))
+                                }
+                              })
+                              .catch(() => {})
+                            onChangedRef.current?.()
                           }}
                         />
                       </TableCell>

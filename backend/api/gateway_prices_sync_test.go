@@ -30,6 +30,15 @@ func TestSyncGatewayRemotePrices(t *testing.T) {
 		switch r.URL.Path {
 		case "/prices.json":
 			_, _ = w.Write([]byte(`{"vendor/brand-new-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}`))
+		case "/prices.sha256":
+			http.NotFound(w, r)
+		case "/modelsdev.json":
+			if r.Header.Get("If-None-Match") == `"md-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"md-v1"`)
+			_, _ = w.Write([]byte(`{"openai":{"models":{"md-synced-model":{"cost":{"input":1,"output":2}}}}}`))
 		case "/reference.json":
 			_, _ = w.Write([]byte(`{
 				"zai/only-in-reference":{"input_cost_per_token":0.0000006,"output_cost_per_token":0.0000022,"cache_read_input_token_cost":0.00000011},
@@ -55,8 +64,14 @@ func TestSyncGatewayRemotePrices(t *testing.T) {
 	}
 
 	svc.StartPricing(config.PricingConfig{
-		Enabled: true, RemoteURL: remote.URL + "/prices.json", ReferenceURL: remote.URL + "/reference.json",
-		DataDir: t.TempDir(), HashCheckIntervalMinutes: 60, UpdateIntervalHours: 24,
+		Enabled:                  true,
+		RemoteURL:                remote.URL + "/prices.json",
+		HashURL:                  remote.URL + "/prices.sha256",
+		ModelsDevURL:             remote.URL + "/modelsdev.json",
+		ReferenceURL:             remote.URL + "/reference.json",
+		DataDir:                  t.TempDir(),
+		HashCheckIntervalMinutes: 60,
+		UpdateIntervalHours:      24,
 	})
 	defer svc.Stop()
 	rec := post()

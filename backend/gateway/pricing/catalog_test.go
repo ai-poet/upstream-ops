@@ -22,6 +22,9 @@ func TestPricingCatalogSyncsRemoteByHash(t *testing.T) {
 			_, _ = w.Write(body)
 		case "/prices.sha256":
 			_, _ = w.Write([]byte(hash() + "  prices.json\n"))
+		case "/modelsdev.json":
+			w.Header().Set("ETag", `"md-v1"`)
+			_, _ = w.Write([]byte(testModelsDevBody))
 		default:
 			http.NotFound(w, r)
 		}
@@ -33,6 +36,7 @@ func TestPricingCatalogSyncsRemoteByHash(t *testing.T) {
 		Enabled:                  true,
 		RemoteURL:                server.URL + "/prices.json",
 		HashURL:                  server.URL + "/prices.sha256",
+		ModelsDevURL:             server.URL + "/modelsdev.json",
 		DataDir:                  t.TempDir(),
 		HashCheckIntervalMinutes: 60,
 	}, nil)

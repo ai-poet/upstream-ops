@@ -94,8 +94,10 @@ type Catalog struct {
 	fallbacks map[string]ModelPricing
 	overrides *storage.ModelPriceOverrides
 	// modelsDev 官方参考价索引（小写模型 ID → 价格），整体替换，不做增量修改。
-	modelsDev     map[string]ModelPricing
-	modelsDevETag string
+	modelsDev         map[string]ModelPricing
+	modelsDevETag     string
+	modelsDevETagURL  string
+	modelsDevCacheDir string
 	// overrideCache 价格覆盖整表缓存（计费每个请求都要查，表很小）；写入后随网关配置版本失效
 	overrideCacheOnce sync.Once
 	overrideCache     *cfgcache.Cache[string, priceOverrideSnapshot]
@@ -104,8 +106,10 @@ type Catalog struct {
 	firstTierFallback bool
 
 	runMu sync.Mutex
-	// syncMu 后台定时同步与管理端手动同步（SyncNow）不同时下载
+	// syncMu 后台定时同步与管理端手动同步（SyncNow）不同时下载 LiteLLM 价目表
 	syncMu sync.Mutex
+	// modelsDevSyncMu 后台定时同步与管理端手动同步不同时下载 / 落盘 models.dev 缓存
+	modelsDevSyncMu sync.Mutex
 	// ref 参考价目表（见 reference.go）
 	ref    referenceTable
 	stopCh chan struct{}
@@ -286,12 +290,25 @@ func (c *Catalog) Start(cfg config.PricingConfig, log *slog.Logger) {
 	c.Stop()
 	cfg = cfg.WithDefaults()
 	c.runMu.Lock()
+	prevModelsDevURL := strings.TrimSpace(c.cfg.ModelsDevURL)
+	prevDataDir := c.cfg.DataDir
 	c.cfg = cfg
 	c.log = log
 	c.client = &http.Client{Timeout: 30 * time.Second}
 	c.stopCh = make(chan struct{})
 	stopCh := c.stopCh
 	c.runMu.Unlock()
+
+	if prevModelsDevURL != "" && (prevModelsDevURL != strings.TrimSpace(cfg.ModelsDevURL) || prevDataDir != cfg.DataDir) {
+		c.mu.Lock()
+		c.modelsDevETag = ""
+		c.modelsDevETagURL = ""
+		c.modelsDevCacheDir = ""
+		c.mu.Unlock()
+		if _, err := c.loadModelsDev(modelsDevSnapshotJSON); err != nil {
+			c.logError("reset embedded models.dev prices failed", err)
+		}
+	}
 
 	if body, err := os.ReadFile(cfg.FallbackFile); err == nil {
 		if err := c.loadDefaults(body); err != nil {
@@ -434,13 +451,17 @@ var ErrSyncDisabled = errors.New("remote pricing sync is disabled")
 
 // SyncResult 一次手动同步的结果。
 type SyncResult struct {
-	Models   int       `json:"models"`  // 同步后价目表里的模型条目数
-	Changed  bool      `json:"changed"` // 远程有新版本并已下载
-	Hash     string    `json:"hash"`
-	SyncedAt time.Time `json:"synced_at"`
+	Models           int       `json:"models"`  // 同步后 LiteLLM 价目表里的模型条目数
+	Changed          bool      `json:"changed"` // 远程有新版本并已下载（LiteLLM 或 models.dev 任一变化）
+	Hash             string    `json:"hash"`
+	SyncedAt         time.Time `json:"synced_at"`
+	ModelsDevModels  int       `json:"models_dev_models,omitempty"`  // 同步后 models.dev 索引里的模型条目数
+	ModelsDevSynced  bool      `json:"models_dev_synced,omitempty"`  // 本次是否成功完成 models.dev 条件同步
+	ModelsDevChanged bool      `json:"models_dev_changed,omitempty"` // models.dev 是否有更新（非 304）
+	ModelsDevError   string    `json:"models_dev_error,omitempty"`   // models.dev 同步失败时的错误摘要
 }
 
-// SyncNow 立即检查远程价目表：哈希变了（或拿不到哈希）就下载并热更新，没变就沿用当前表。
+// SyncNow 立即检查远程价目表（LiteLLM 与 models.dev）：有更新就下载并热更新，没变就沿用当前表。
 // 管理端「从远程同步」调用；不用等下一次定时检查。
 func (c *Catalog) SyncNow() (SyncResult, error) {
 	c.syncMu.Lock()
@@ -448,35 +469,75 @@ func (c *Catalog) SyncNow() (SyncResult, error) {
 	c.runMu.Lock()
 	cfg, client := c.cfg, c.client
 	c.runMu.Unlock()
-	if !cfg.Enabled || strings.TrimSpace(cfg.RemoteURL) == "" {
+	hasRemote := strings.TrimSpace(cfg.RemoteURL) != ""
+	hasModelsDev := strings.TrimSpace(cfg.ModelsDevURL) != ""
+	if !cfg.Enabled || (!hasRemote && !hasModelsDev) {
 		return SyncResult{}, ErrSyncDisabled
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	c.mu.RLock()
-	before := c.hash
-	c.mu.RUnlock()
 
-	remoteHash := ""
-	if strings.TrimSpace(cfg.HashURL) != "" {
-		if h, err := c.fetchText(client, cfg.HashURL, 10*time.Second); err == nil {
-			remoteHash = firstField(h)
+	var (
+		liteChanged bool
+		liteErr     error
+	)
+	if hasRemote {
+		c.mu.RLock()
+		before := c.hash
+		c.mu.RUnlock()
+
+		remoteHash := ""
+		if strings.TrimSpace(cfg.HashURL) != "" {
+			if h, err := c.fetchText(client, cfg.HashURL, 10*time.Second); err == nil {
+				remoteHash = firstField(h)
+			}
+		}
+		if remoteHash == "" || !strings.EqualFold(remoteHash, before) {
+			if err := c.download(client, remoteHash); err != nil {
+				liteErr = err
+			}
+		}
+		if liteErr == nil {
+			c.mu.RLock()
+			liteChanged = !strings.EqualFold(c.hash, before)
+			c.mu.RUnlock()
 		}
 	}
-	if remoteHash == "" || !strings.EqualFold(remoteHash, before) {
-		if err := c.download(client, remoteHash); err != nil {
-			return SyncResult{}, err
-		}
+
+	var (
+		mdChanged bool
+		mdErr     error
+	)
+	if hasModelsDev {
+		mdChanged, mdErr = c.syncModelsDevWithClient(context.Background(), cfg, client)
 	}
+
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return SyncResult{
-		Models:   len(c.defaults),
-		Changed:  !strings.EqualFold(c.hash, before),
-		Hash:     c.hash,
-		SyncedAt: time.Now(),
-	}, nil
+	res := SyncResult{
+		Models:           len(c.defaults),
+		Changed:          liteChanged || mdChanged,
+		Hash:             c.hash,
+		SyncedAt:         time.Now(),
+		ModelsDevModels:  len(c.modelsDev),
+		ModelsDevSynced:  hasModelsDev && mdErr == nil,
+		ModelsDevChanged: mdChanged,
+	}
+	c.mu.RUnlock()
+	if mdErr != nil {
+		res.ModelsDevError = mdErr.Error()
+	}
+
+	if liteErr != nil && mdErr != nil {
+		return res, fmt.Errorf("litellm: %w; models.dev: %v", liteErr, mdErr)
+	}
+	if liteErr != nil {
+		return res, liteErr
+	}
+	if !hasRemote && mdErr != nil {
+		return res, mdErr
+	}
+	return res, nil
 }
 
 func (c *Catalog) download(client *http.Client, remoteHash string) error {
@@ -620,21 +681,24 @@ func (c *Catalog) seedFallbackPrices() {
 
 // DefaultPriceItem 内置默认价（管理端只读展示）。
 type DefaultPriceItem struct {
-	ModelName                          string  `json:"model_name"`
-	InputPricePerToken                 float64 `json:"input_price_per_token"`
-	InputPricePerTokenPriority         float64 `json:"input_price_per_token_priority"`
-	OutputPricePerToken                float64 `json:"output_price_per_token"`
-	OutputPricePerTokenPriority        float64 `json:"output_price_per_token_priority"`
-	CacheCreationPricePerToken         float64 `json:"cache_creation_price_per_token"`
-	CacheCreationPricePerTokenPriority float64 `json:"cache_creation_price_per_token_priority"`
-	CacheCreation1hPricePerToken       float64 `json:"cache_creation_1h_price_per_token"`
-	CacheReadPricePerToken             float64 `json:"cache_read_price_per_token"`
-	CacheReadPricePerTokenPriority     float64 `json:"cache_read_price_per_token_priority"`
-	ImageOutputPricePerToken           float64 `json:"image_output_price_per_token"`
-	LongContextInputThreshold          int     `json:"long_context_input_threshold"`
-	LongContextInputMultiplier         float64 `json:"long_context_input_multiplier"`
-	LongContextOutputMultiplier        float64 `json:"long_context_output_multiplier"`
-	ReasoningPricePerToken             float64 `json:"reasoning_price_per_token"`
+	ModelName                          string      `json:"model_name"`
+	BillingMode                        BillingMode `json:"billing_mode,omitempty"`
+	InputPricePerToken                 float64     `json:"input_price_per_token"`
+	InputPricePerTokenPriority         float64     `json:"input_price_per_token_priority"`
+	OutputPricePerToken                float64     `json:"output_price_per_token"`
+	OutputPricePerTokenPriority        float64     `json:"output_price_per_token_priority"`
+	CacheCreationPricePerToken         float64     `json:"cache_creation_price_per_token"`
+	CacheCreationPricePerTokenPriority float64     `json:"cache_creation_price_per_token_priority"`
+	CacheCreation1hPricePerToken       float64     `json:"cache_creation_1h_price_per_token"`
+	CacheCreation12hPricePerToken      float64     `json:"cache_creation_12h_price_per_token"`
+	CacheReadPricePerToken             float64     `json:"cache_read_price_per_token"`
+	CacheReadPricePerTokenPriority     float64     `json:"cache_read_price_per_token_priority"`
+	ImageOutputPricePerToken           float64     `json:"image_output_price_per_token"`
+	OutputPricePerImage                float64     `json:"output_price_per_image,omitempty"`
+	LongContextInputThreshold          int         `json:"long_context_input_threshold"`
+	LongContextInputMultiplier         float64     `json:"long_context_input_multiplier"`
+	LongContextOutputMultiplier        float64     `json:"long_context_output_multiplier"`
+	ReasoningPricePerToken             float64     `json:"reasoning_price_per_token"`
 	// ContextTierCount 上下文分档数量（>0 表示超过阈值后整单按档价计）。
 	ContextTierCount int `json:"context_tier_count"`
 	// Source 价格来源：models.dev:<平台>/<模型>[+litellm] / litellm / fallback
@@ -672,6 +736,7 @@ func (c *Catalog) ListDefaults(query string) []DefaultPriceItem {
 		}
 		out = append(out, DefaultPriceItem{
 			ModelName:                          name,
+			BillingMode:                        p.BillingMode,
 			InputPricePerToken:                 p.InputPricePerToken,
 			InputPricePerTokenPriority:         p.InputPricePerTokenPriority,
 			OutputPricePerToken:                p.OutputPricePerToken,
@@ -679,9 +744,11 @@ func (c *Catalog) ListDefaults(query string) []DefaultPriceItem {
 			CacheCreationPricePerToken:         p.CacheCreationPricePerToken,
 			CacheCreationPricePerTokenPriority: p.CacheCreationPricePerTokenPriority,
 			CacheCreation1hPricePerToken:       p.CacheCreation1hPricePerToken,
+			CacheCreation12hPricePerToken:      p.CacheCreation12hPricePerToken,
 			CacheReadPricePerToken:             p.CacheReadPricePerToken,
 			CacheReadPricePerTokenPriority:     p.CacheReadPricePerTokenPriority,
 			ImageOutputPricePerToken:           p.ImageOutputPricePerToken,
+			OutputPricePerImage:                p.OutputPricePerImage,
 			LongContextInputThreshold:          p.LongContextInputThreshold,
 			LongContextInputMultiplier:         p.LongContextInputMultiplier,
 			LongContextOutputMultiplier:        p.LongContextOutputMultiplier,

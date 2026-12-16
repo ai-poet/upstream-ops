@@ -29,6 +29,7 @@ import type {
   GatewayModelSyncResult,
   GatewayModelTestResponse,
   GatewayModelTestResult,
+  GatewayPriceSyncResult,
   GatewayProviderOption,
   GatewayRoute,
   GatewayServiceTierRule,
@@ -169,6 +170,7 @@ export function GatewayPage() {
   const [priceDialogOpen, setPriceDialogOpen] = useState(false)
   const [editingPrice, setEditingPrice] = useState<ModelPriceOverride | null>(null)
   const [priceForm, setPriceForm] = useState<PriceFormState>(emptyPriceForm)
+  const [priceOverrideNotice, setPriceOverrideNotice] = useState<string | null>(null)
   const [defaultsOpen, setDefaultsOpen] = useState(false)
   const [defaultsQuery, setDefaultsQuery] = useState("")
   const [defaultPrices, setDefaultPrices] = useState<ModelDefaultPrice[]>([])
@@ -1204,6 +1206,7 @@ export function GatewayPage() {
           gateway_provider_id: kind === "provider" ? Number(r.gateway_provider_id) || 0 : 0,
           source_group_id: kind === "monitor" ? (r.source_group_id ?? null) : null,
           source_group_name: kind === "monitor" ? (r.source_group_name ?? "") : "",
+          upstream_protocol: r.upstream_protocol ?? "auto",
           user_agent_mode: r.user_agent_mode ?? "passthrough",
           user_agent_custom: r.user_agent_custom ?? "",
         }),
@@ -1280,22 +1283,79 @@ export function GatewayPage() {
 
   function applyDefaultAsOverride(p: ModelDefaultPrice) {
     setEditingPrice(null)
+    const tokenPriced =
+      p.input_price_per_token > 0 ||
+      p.output_price_per_token > 0 ||
+      p.cache_creation_price_per_token > 0 ||
+      p.cache_read_price_per_token > 0 ||
+      (p.reasoning_price_per_token ?? 0) > 0
+    let billingMode: PriceFormState["billing_mode"] = "token"
+    if (
+      p.billing_mode === "per_request" ||
+      p.billing_mode === "image" ||
+      p.billing_mode === "video"
+    ) {
+      billingMode = p.billing_mode
+    } else if (!tokenPriced && (p.output_price_per_image ?? 0) > 0) {
+      billingMode = "image"
+    }
+
+    const base = emptyPriceForm()
     setPriceForm({
-      ...emptyPriceForm(),
+      ...base,
       model_name: p.model_name,
-      billing_mode: "token",
+      billing_mode: billingMode,
       input_mtok: perTokenToMTok(p.input_price_per_token),
       output_mtok: perTokenToMTok(p.output_price_per_token),
       cache_create_mtok: perTokenToMTok(p.cache_creation_price_per_token),
       cache_read_mtok: perTokenToMTok(p.cache_read_price_per_token),
+      cache_create_1h_mtok: perTokenToMTok(p.cache_creation_1h_price_per_token ?? 0),
+      cache_create_12h_mtok: perTokenToMTok(p.cache_creation_12h_price_per_token ?? 0),
+      reasoning_mtok: perTokenToMTok(p.reasoning_price_per_token ?? 0),
+      image_price_1k:
+        billingMode === "image" && (p.output_price_per_image ?? 0) > 0
+          ? String(p.output_price_per_image)
+          : base.image_price_1k,
       enabled: true,
     })
+
+    const uncopied: string[] = []
+    if (p.context_tier_count > 0) {
+      uncopied.push(`长上下文分档（${p.context_tier_count} 档）`)
+    } else if (
+      (p.long_context_input_threshold ?? 0) > 0 &&
+      ((p.long_context_input_multiplier ?? 0) > 1 || (p.long_context_output_multiplier ?? 0) > 1)
+    ) {
+      uncopied.push(`长上下文加价倍率（>${p.long_context_input_threshold} tokens）`)
+    }
+    if (
+      (p.input_price_per_token_priority ?? 0) > 0 ||
+      (p.output_price_per_token_priority ?? 0) > 0 ||
+      (p.cache_creation_price_per_token_priority ?? 0) > 0 ||
+      (p.cache_read_price_per_token_priority ?? 0) > 0
+    ) {
+      uncopied.push("Priority 服务档专属价")
+    }
+    if ((p.image_output_price_per_token ?? 0) > 0) {
+      uncopied.push("图片输出 token 专属价")
+    }
+    if (billingMode !== "token") {
+      uncopied.push("非 Token 计费档位（请核对按次/图片/视频各档单价）")
+    }
+    if (uncopied.length > 0) {
+      const notice = `该默认价包含覆盖表无法自动复制的配置：${uncopied.join("、")}。保存覆盖后将不再继承这些默认档价，请核对或按需补全。`
+      setPriceOverrideNotice(notice)
+      toast.warning(notice)
+    } else {
+      setPriceOverrideNotice(null)
+    }
     setDefaultsOpen(false)
     setPriceDialogOpen(true)
   }
 
   function openCreatePrice() {
     setEditingPrice(null)
+    setPriceOverrideNotice(null)
     setPriceForm(emptyPriceForm())
     setPriceDialogOpen(true)
   }
@@ -1306,7 +1366,7 @@ export function GatewayPage() {
     setSyncingPrices(true)
     try {
       const res = await apiFetch<{
-        sync?: { models: number; changed: boolean }
+        sync?: GatewayPriceSyncResult
         sync_error?: string
         reference_error?: string
         items: UnpricedModel[]
@@ -1330,12 +1390,19 @@ export function GatewayPage() {
           : `网关价目表已是最新（${res.sync.models} 个模型）`
         : `网关价目表同步失败：${res.sync_error ?? "未知错误"}`
       const parts = [head]
+      if (res.sync?.models_dev_error) {
+        parts.push(`models.dev 同步失败：${res.sync.models_dev_error}`)
+      } else if (res.sync?.models_dev_synced && (res.sync.models_dev_models ?? 0) > 0) {
+        parts.push(
+          `models.dev ${res.sync.models_dev_changed ? "已更新" : "已是最新"}（${res.sync.models_dev_models} 个模型）`,
+        )
+      }
       if (found > 0) parts.push(`${found} 个模型找到了价格`)
       if (withRef > 0) parts.push(`${withRef} 个模型查到了参考价，确认后可一键采用`)
       if (still.length - withRef > 0) parts.push(`${still.length - withRef} 个模型参考表里也没有，需要手动设置`)
       if (res.reference_error) parts.push(`查参考价失败：${res.reference_error}`)
       const message = parts.join("；")
-      if (!res.sync || res.reference_error) toast.warning(message)
+      if (!res.sync || res.sync.models_dev_error || res.reference_error) toast.warning(message)
       else toast.success(message)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "同步远程价目表失败")
@@ -1390,12 +1457,14 @@ export function GatewayPage() {
   /** 给找不到价格的模型新建价格覆盖（模型名预填） */
   function openPriceForModel(model: string) {
     setEditingPrice(null)
+    setPriceOverrideNotice(null)
     setPriceForm({ ...emptyPriceForm(), model_name: model })
     setPriceDialogOpen(true)
   }
 
   function openEditPrice(p: ModelPriceOverride) {
     setEditingPrice(p)
+    setPriceOverrideNotice(null)
     setPriceForm({
       model_name: p.model_name,
       billing_mode: p.billing_mode || "token",
@@ -2023,7 +2092,11 @@ export function GatewayPage() {
             editingPrice={editingPrice}
             priceForm={priceForm}
             setPriceForm={setPriceForm}
-            onPriceDialogOpenChange={setPriceDialogOpen}
+            priceOverrideNotice={priceOverrideNotice}
+            onPriceDialogOpenChange={(open) => {
+              setPriceDialogOpen(open)
+              if (!open) setPriceOverrideNotice(null)
+            }}
             onCreatePrice={openCreatePrice}
             onSavePrice={() => void savePrice()}
             onOpenDefaults={() => void openDefaultsModal()}

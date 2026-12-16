@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -146,8 +148,123 @@ func (svc *core) resetUpstreamClients() {
 
 // ---------- key helpers ----------
 
-// upstreamModelsTimeout 拉上游 /v1/models 的超时（只作用于这一次请求的 context）。
+// upstreamModelsTimeout 拉上游模型列表的超时（只作用于这一次请求的 context）。
 var upstreamModelsTimeout = 30 * time.Second
+
+const (
+	geminiUpstreamModelsMaxPages     = 20
+	geminiUpstreamModelsMaxBodyBytes = 4 << 20
+)
+
+// routeUpstreamProtocol 解析路由（含直连 Provider 默认协议）声明的上游协议。
+// 未显式指定协议时返回 auto（拉模型时除显式 gemini 外保持 OpenAI /v1/models）。
+func routeUpstreamProtocol(route *storage.GatewayRoute, provider *storage.GatewayProvider) string {
+	if route == nil {
+		return storage.GatewayUpstreamProtocolAuto
+	}
+	proto := normalizeUpstreamProtocol(route.UpstreamProtocol)
+	if proto == storage.GatewayUpstreamProtocolAuto &&
+		route.NormalizeSourceKind() == storage.GatewayRouteSourceProvider &&
+		provider != nil {
+		if p := normalizeProviderProtocol(provider.UpstreamProtocol); p != storage.GatewayUpstreamProtocolAuto {
+			proto = p
+		}
+	}
+	return proto
+}
+
+// fetchUpstreamModelsForProtocol 按路由上游协议拉取模型列表：
+// 上游协议显式为 gemini（含直连 provider 默认协议）时走原生 GET /v1beta/models，其它走 OpenAI GET /v1/models。
+func (svc *core) fetchUpstreamModelsForProtocol(ctx context.Context, ch *storage.Channel, apiKey, userAgent, upstreamProtocol string) ([]string, error) {
+	if normalizeUpstreamProtocol(upstreamProtocol) == storage.GatewayUpstreamProtocolGemini {
+		return svc.fetchGeminiUpstreamModels(ctx, ch, apiKey, userAgent)
+	}
+	return svc.fetchUpstreamModels(ctx, ch, apiKey, userAgent)
+}
+
+// fetchGeminiUpstreamModels 拉取 Gemini 原生上游 GET /v1beta/models（x-goog-api-key，跟随 nextPageToken，最多翻 20 页），
+// 只保留 supportedGenerationMethods 为空或支持 generateContent / streamGenerateContent 的模型，并去掉 models/ 前缀。
+//
+// 复用渠道共享 client，仅通过请求 context 限时，不修改 client.Timeout。
+func (svc *core) fetchGeminiUpstreamModels(ctx context.Context, ch *storage.Channel, apiKey, userAgent string) ([]string, error) {
+	client := svc.httpClientForChannel(ch)
+	ctx, cancel := context.WithTimeout(ctx, upstreamModelsTimeout)
+	defer cancel()
+
+	base := strings.TrimRight(ch.SiteURL, "/") + "/v1beta/models"
+	ua := withDefaultUserAgent(userAgent, svc.defaultUpstreamUserAgent())
+	var out []string
+	pageToken := ""
+	for range geminiUpstreamModelsMaxPages {
+		q := url.Values{}
+		q.Set("pageSize", strconv.Itoa(geminiMaxPageSize))
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		fullURL := base + "?" + q.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build GET %s: %w", base, err)
+		}
+		req.Header.Set("x-goog-api-key", apiKey)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("GET %s: %w", base, err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, geminiUpstreamModelsMaxBodyBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("GET %s: read body: %w", base, readErr)
+		}
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("GET %s: %w", base, connector.HTTPStatusError(resp.StatusCode, body))
+		}
+		var parsed struct {
+			Models []struct {
+				Name                       string   `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			snippet := svc.extractUpstreamErrorSnippet(body)
+			if snippet == "" {
+				snippet = truncateRunes(string(body), 200)
+			}
+			if snippet == "" {
+				return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON: %w", base, resp.StatusCode, err)
+			}
+			return nil, fmt.Errorf("GET %s: HTTP %d invalid models JSON (%v): %s", base, resp.StatusCode, err, snippet)
+		}
+		for _, m := range parsed.Models {
+			id := protocol.GeminiModelID(m.Name)
+			if id == "" || !geminiSupportsGenerate(m.SupportedGenerationMethods) {
+				continue
+			}
+			out = append(out, id)
+		}
+		next := strings.TrimSpace(parsed.NextPageToken)
+		if next == "" || next == pageToken {
+			break
+		}
+		pageToken = next
+	}
+	return out, nil
+}
+
+func geminiSupportsGenerate(methods []string) bool {
+	if len(methods) == 0 {
+		return true
+	}
+	for _, m := range methods {
+		if m == "generateContent" || m == "streamGenerateContent" {
+			return true
+		}
+	}
+	return false
+}
 
 // fetchUpstreamModels 拉取上游 /v1/models。
 // userAgent 为组+路由解析结果；空则回落默认 UA（无客户端可透传）。

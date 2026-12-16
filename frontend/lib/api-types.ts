@@ -972,6 +972,10 @@ export interface GatewayUsageLog {
   output_price_per_token?: number
   cache_read_price_per_token?: number
   cache_creation_price_per_token?: number
+  reasoning_price_per_token?: number
+  image_output_price_per_token?: number
+  cache_creation_1h_price_per_token?: number
+  cache_creation_12h_price_per_token?: number
   reasoning_effort_multiplier?: number
   account_stats_cost?: number
   rate_multiplier: number
@@ -1095,13 +1099,38 @@ export interface ReferencePrice {
   first_tier_up_to?: number
 }
 
-/** 内置默认价（只读），字段与覆盖表 per-token 一致 */
+/** 管理端「从远程同步」结果（LiteLLM 与 models.dev 合并结果） */
+export interface GatewayPriceSyncResult {
+  models: number
+  changed: boolean
+  hash?: string
+  synced_at?: string
+  models_dev_models?: number
+  models_dev_synced?: boolean
+  models_dev_changed?: boolean
+  models_dev_error?: string
+}
+
+/** 内置默认价（只读），字段与后端 pricing.DefaultPriceItem 对齐 */
 export interface ModelDefaultPrice {
   model_name: string
+  billing_mode?: "token" | "per_request" | "image" | "video" | string
   input_price_per_token: number
+  input_price_per_token_priority?: number
   output_price_per_token: number
+  output_price_per_token_priority?: number
   cache_creation_price_per_token: number
+  cache_creation_price_per_token_priority?: number
+  cache_creation_1h_price_per_token?: number
+  cache_creation_12h_price_per_token?: number
   cache_read_price_per_token: number
+  cache_read_price_per_token_priority?: number
+  image_output_price_per_token?: number
+  output_price_per_image?: number
+  long_context_input_threshold?: number
+  long_context_input_multiplier?: number
+  long_context_output_multiplier?: number
+  reasoning_price_per_token?: number
   /** models.dev:<平台>/<模型>[+litellm] / litellm / fallback */
   source: string
   /** >0 表示超过上下文阈值后整单按更高档价计费 */

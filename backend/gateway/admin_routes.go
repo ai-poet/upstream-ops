@@ -416,12 +416,21 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 		GatewayProviderID: in.GatewayProviderID,
 		SourceGroupID:     in.SourceGroupID,
 		SourceGroupName:   strings.TrimSpace(in.SourceGroupName),
+		UpstreamProtocol:  normalizeUpstreamProtocol(in.UpstreamProtocol),
 		UserAgentMode:     NormalizeUserAgentMode(in.UserAgentMode),
 		UserAgentCustom:   strings.TrimSpace(in.UserAgentCustom),
 	}
+	// 已有路由调用方未显式传 upstream_protocol 时，沿用已落库协议，避免已配 Gemini 路由回退到 /v1/models。
+	if strings.TrimSpace(in.UpstreamProtocol) == "" && route.ID > 0 && a.Routes != nil {
+		if persisted, err := a.Routes.FindByID(route.ID); err == nil && persisted != nil &&
+			persisted.GatewayGroupID == groupID && storage.SameGatewayRouteSource(*persisted, route) {
+			route.UpstreamProtocol = normalizeUpstreamProtocol(persisted.UpstreamProtocol)
+		}
+	}
 	var (
-		ch     *storage.Channel
-		secret string
+		ch       *storage.Channel
+		provider *storage.GatewayProvider
+		secret   string
 	)
 	if route.NormalizeSourceKind() == storage.GatewayRouteSourceProvider {
 		if route.GatewayProviderID == 0 || a.Providers == nil {
@@ -437,7 +446,8 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 		if secret, err = a.Cipher.Decrypt(p.APIKeyCipher); err != nil || strings.TrimSpace(secret) == "" {
 			return nil, errors.New("直连渠道的密钥为空或解密失败")
 		}
-		ch = &storage.Channel{Name: p.Name, SiteURL: strings.TrimRight(p.BaseURL, "/")}
+		provider = p
+		ch = &storage.Channel{Name: p.Name, SiteURL: strings.TrimRight(p.BaseURL, "/"), ProxyEnabled: p.ProxyEnabled}
 	} else {
 		if route.SourceChannelID == 0 {
 			return nil, errors.New("请先选择监控渠道")
@@ -452,7 +462,13 @@ func (a *AdminService) FetchRouteModels(ctx context.Context, groupID uint, in Ro
 			return nil, fmt.Errorf("准备上游密钥失败: %w", err)
 		}
 	}
-	models, err := a.fetchUpstreamModels(ctx, ch, secret, a.resolveAdminUserAgent(group, &route))
+	models, err := a.fetchUpstreamModelsForProtocol(
+		ctx,
+		ch,
+		secret,
+		a.resolveAdminUserAgent(group, &route),
+		routeUpstreamProtocol(&route, provider),
+	)
 	if err != nil {
 		return nil, err
 	}

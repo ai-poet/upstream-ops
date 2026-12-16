@@ -633,11 +633,15 @@ type GatewayUsageLog struct {
 	TotalCost         float64 `gorm:"not null;default:0" json:"total_cost"`
 	ActualCost        float64 `gorm:"not null;default:0" json:"actual_cost"`
 	// 计费单价快照（USD/token，已含长上下文分档与 service tier），便于事后解释费用。
-	PriceSource                string  `gorm:"size:160;not null;default:''" json:"price_source"`
-	InputPricePerToken         float64 `gorm:"not null;default:0" json:"input_price_per_token"`
-	OutputPricePerToken        float64 `gorm:"not null;default:0" json:"output_price_per_token"`
-	CacheReadPricePerToken     float64 `gorm:"not null;default:0" json:"cache_read_price_per_token"`
-	CacheCreationPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
+	PriceSource                   string  `gorm:"size:160;not null;default:''" json:"price_source"`
+	InputPricePerToken            float64 `gorm:"not null;default:0" json:"input_price_per_token"`
+	OutputPricePerToken           float64 `gorm:"not null;default:0" json:"output_price_per_token"`
+	CacheReadPricePerToken        float64 `gorm:"not null;default:0" json:"cache_read_price_per_token"`
+	CacheCreationPricePerToken    float64 `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
+	ReasoningPricePerToken        float64 `gorm:"not null;default:0" json:"reasoning_price_per_token"`
+	ImageOutputPricePerToken      float64 `gorm:"not null;default:0" json:"image_output_price_per_token"`
+	CacheCreation1hPricePerToken  float64 `gorm:"not null;default:0" json:"cache_creation_1h_price_per_token"`
+	CacheCreation12hPricePerToken float64 `gorm:"not null;default:0" json:"cache_creation_12h_price_per_token"`
 	// ReasoningEffortMultiplier 按推理等级应用的整单倍率（未配置为 1）。
 	ReasoningEffortMultiplier float64 `gorm:"not null;default:1" json:"reasoning_effort_multiplier"`
 	AccountStatsCost          float64 `gorm:"not null;default:0" json:"account_stats_cost"`

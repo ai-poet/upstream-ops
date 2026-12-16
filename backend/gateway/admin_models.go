@@ -141,14 +141,15 @@ func (a *AdminService) pullRouteModels(ctx context.Context, group *storage.Gatew
 		if rr.Label == "" {
 			rr.Label = fmt.Sprintf("直连 #%d", route.GatewayProviderID)
 		}
-		// 用 provider base + key 拉 /v1/models
+		// 用 provider base + key 拉上游模型列表（按协议选择 Gemini /v1beta/models 或 OpenAI /v1/models）
 		pseudo := &storage.Channel{
-			ID:      0,
-			Name:    rr.Label,
-			SiteURL: target.BaseURL,
+			ID:           0,
+			Name:         rr.Label,
+			SiteURL:      target.BaseURL,
+			ProxyEnabled: target.Provider != nil && target.Provider.ProxyEnabled,
 		}
 		var fetchErr error
-		models, fetchErr = a.fetchUpstreamModels(ctx, pseudo, target.APIKey, ua)
+		models, fetchErr = a.fetchUpstreamModelsForProtocol(ctx, pseudo, target.APIKey, ua, routeUpstreamProtocol(&route, target.Provider))
 		if fetchErr != nil {
 			rr.Error = fetchErr.Error()
 			return routeModelPull{rr: rr}
@@ -173,7 +174,7 @@ func (a *AdminService) pullRouteModels(ctx context.Context, group *storage.Gatew
 			return routeModelPull{rr: rr}
 		}
 		var fetchErr error
-		models, fetchErr = a.fetchUpstreamModels(ctx, ch, secret, ua)
+		models, fetchErr = a.fetchUpstreamModelsForProtocol(ctx, ch, secret, ua, routeUpstreamProtocol(&route, nil))
 		if fetchErr != nil {
 			rr.Error = fetchErr.Error()
 			return routeModelPull{rr: rr}

@@ -2,6 +2,10 @@ package pricing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -271,5 +276,279 @@ func TestPricingStopCancelsModelsDevDownload(t *testing.T) {
 	cat.Stop()
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("Stop waited %s for the in-flight download", elapsed)
+	}
+}
+
+func TestSyncNowTriggersModelsDevAndConditional304(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		mdBody        = testModelsDevBody
+		mdETag        = `"md-v1"`
+		mdHits        int
+		mdNotModified int
+		liteBody      = []byte(`{"lite-only":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002}}`)
+		liteHash      = fmt.Sprintf("%x", sha256.Sum256(liteBody))
+		liteDownloads int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/prices.json":
+			liteDownloads++
+			_, _ = w.Write(liteBody)
+		case "/prices.sha256":
+			_, _ = w.Write([]byte(liteHash + " prices.json\n"))
+		case "/modelsdev.json":
+			mdHits++
+			if r.Header.Get("If-None-Match") == mdETag {
+				mdNotModified++
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", mdETag)
+			_, _ = w.Write([]byte(mdBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := NewCatalog(nil)
+	cat.cfg = config.PricingConfig{
+		Enabled:      true,
+		RemoteURL:    srv.URL + "/prices.json",
+		HashURL:      srv.URL + "/prices.sha256",
+		ModelsDevURL: srv.URL + "/modelsdev.json",
+		DataDir:      t.TempDir(),
+	}
+	cat.client = srv.Client()
+
+	// 首次手动同步：同时更新 LiteLLM 与 models.dev
+	res1, err := cat.SyncNow()
+	if err != nil {
+		t.Fatalf("SyncNow #1: %v", err)
+	}
+	if !res1.Changed || res1.Models != 1 || !res1.ModelsDevSynced || !res1.ModelsDevChanged || res1.ModelsDevModels != 1 || res1.ModelsDevError != "" {
+		t.Fatalf("SyncNow #1 res = %+v", res1)
+	}
+	if p := cat.Resolve("sync-model"); p.InputPricePerToken != 1e-6 || p.Source != "models.dev:openai/sync-model" {
+		t.Fatalf("sync-model after SyncNow #1 = %+v", p)
+	}
+
+	// 第二次手动同步：两边都没变，models.dev 返回 304
+	res2, err := cat.SyncNow()
+	if err != nil {
+		t.Fatalf("SyncNow #2: %v", err)
+	}
+	if res2.Changed || !res2.ModelsDevSynced || res2.ModelsDevChanged || res2.ModelsDevError != "" {
+		t.Fatalf("SyncNow #2 res = %+v", res2)
+	}
+	mu.Lock()
+	gotHits, got304, gotLite := mdHits, mdNotModified, liteDownloads
+	mu.Unlock()
+	if gotHits != 2 || got304 != 1 || gotLite != 1 {
+		t.Fatalf("hits=%d notModified=%d liteDownloads=%d, want 2/1/1", gotHits, got304, gotLite)
+	}
+
+	// 仅 models.dev 更新时，SyncNow 也标记 Changed=true 并热更新
+	mu.Lock()
+	mdETag = `"md-v2"`
+	mdBody = `{"openai":{"models":{"sync-model-v2":{"cost":{"input":3,"output":6}}}}}`
+	mu.Unlock()
+	res3, err := cat.SyncNow()
+	if err != nil {
+		t.Fatalf("SyncNow #3: %v", err)
+	}
+	if !res3.Changed || !res3.ModelsDevSynced || !res3.ModelsDevChanged {
+		t.Fatalf("SyncNow #3 res = %+v", res3)
+	}
+	if p := cat.Resolve("sync-model-v2"); p.InputPricePerToken != 3e-6 {
+		t.Fatalf("sync-model-v2 = %+v", p)
+	}
+
+	// ModelsDevURL 为空时 syncModelsDev 为 no-op，不发网络请求
+	noMD := NewCatalog(nil)
+	noMD.cfg = config.PricingConfig{Enabled: true, ModelsDevURL: "", DataDir: t.TempDir()}
+	noMD.client = srv.Client()
+	if err := noMD.syncModelsDev(context.Background()); err != nil {
+		t.Fatalf("empty ModelsDevURL should be no-op: %v", err)
+	}
+
+	// Enabled=false 时 SyncNow 返回 ErrSyncDisabled，不触发 models.dev 同步
+	disabled := NewCatalog(nil)
+	disabled.cfg = config.PricingConfig{Enabled: false, RemoteURL: srv.URL + "/prices.json", ModelsDevURL: srv.URL + "/modelsdev.json", DataDir: t.TempDir()}
+	disabled.client = srv.Client()
+	if _, err := disabled.SyncNow(); !errors.Is(err, ErrSyncDisabled) {
+		t.Fatalf("disabled SyncNow err = %v", err)
+	}
+}
+
+func TestSyncModelsDevURLAndCacheDirChangeInvalidatesETag(t *testing.T) {
+	var seenIfNoneMatchB []string
+	var mu sync.Mutex
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"shared-etag"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"shared-etag"`)
+		_, _ = w.Write([]byte(`{"openai":{"models":{"model-a":{"cost":{"input":1,"output":2}}}}}`))
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenIfNoneMatchB = append(seenIfNoneMatchB, r.Header.Get("If-None-Match"))
+		mu.Unlock()
+		if r.Header.Get("If-None-Match") == `"shared-etag"` {
+			// 若错误复用 A 的 ETag 会误返 304
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"shared-etag"`)
+		_, _ = w.Write([]byte(`{"openai":{"models":{"model-b":{"cost":{"input":4,"output":8}}}}}`))
+	}))
+	defer srvB.Close()
+
+	dir := t.TempDir()
+	cat := NewCatalog(nil)
+	cat.cfg = config.PricingConfig{Enabled: true, ModelsDevURL: srvA.URL, DataDir: dir}
+	cat.client = srvA.Client()
+	if err := cat.syncModelsDev(context.Background()); err != nil {
+		t.Fatalf("sync A: %v", err)
+	}
+	if p := cat.Resolve("model-a"); p.InputPricePerToken != 1e-6 {
+		t.Fatalf("model-a = %+v", p)
+	}
+	// 验证 etag 文件采用 JSON {url, etag} 格式
+	etagRaw, err := os.ReadFile(filepath.Join(dir, modelsDevETagFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta modelsDevETagMeta
+	if err := json.Unmarshal(etagRaw, &meta); err != nil || meta.URL != srvA.URL || meta.ETag != `"shared-etag"` {
+		t.Fatalf("etag file = %q err=%v", etagRaw, err)
+	}
+
+	// 新实例切到 srvB 但指着旧 dir：loadModelsDevCached 不得复用 srvA 的缓存索引与 ETag
+	restartedB := NewCatalog(nil)
+	restartedB.cfg = config.PricingConfig{Enabled: true, ModelsDevURL: srvB.URL, DataDir: dir}
+	if err := restartedB.loadModelsDevCached(); err != nil {
+		t.Fatalf("loadModelsDevCached with different url: %v", err)
+	}
+	if restartedB.modelsDevETag != "" {
+		t.Fatalf("mismatched URL must clear etag, got %q", restartedB.modelsDevETag)
+	}
+	if _, ok := restartedB.Lookup("model-a"); ok {
+		t.Fatalf("mismatched URL must not load cached model-a")
+	}
+
+	// 运行中切换 ModelsDevURL 从 A → B：不得带旧 ETag 访问 B
+	cat.cfg.ModelsDevURL = srvB.URL
+	if err := cat.syncModelsDev(context.Background()); err != nil {
+		t.Fatalf("sync B: %v", err)
+	}
+	mu.Lock()
+	firstHeaderB := seenIfNoneMatchB[0]
+	mu.Unlock()
+	if firstHeaderB != "" {
+		t.Fatalf("URL change sent stale If-None-Match %q to srvB", firstHeaderB)
+	}
+	if p := cat.Resolve("model-b"); p.InputPricePerToken != 4e-6 {
+		t.Fatalf("model-b after switch = %+v", p)
+	}
+
+	// 切换缓存目录也不复用旧 ETag
+	cat.cfg.DataDir = t.TempDir()
+	if err := cat.syncModelsDev(context.Background()); err != nil {
+		t.Fatalf("sync B new dir: %v", err)
+	}
+	mu.Lock()
+	secondHeaderB := seenIfNoneMatchB[1]
+	mu.Unlock()
+	if secondHeaderB != "" {
+		t.Fatalf("DataDir change sent stale If-None-Match %q", secondHeaderB)
+	}
+
+	// 旧纯文本 etag 文件 + 自定义 URL：忽略不复用
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, modelsDevCacheFile), []byte(`{"openai":{"models":{"legacy-m":{"cost":{"input":1,"output":2}}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, modelsDevETagFile), []byte("\"legacy-etag\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyCat := NewCatalog(nil)
+	legacyCat.cfg = config.PricingConfig{Enabled: true, ModelsDevURL: srvB.URL, DataDir: legacyDir}
+	if err := legacyCat.loadModelsDevCached(); err != nil {
+		t.Fatalf("legacy load: %v", err)
+	}
+	if legacyCat.modelsDevETag != "" {
+		t.Fatalf("legacy etag should not be reused for custom URL, got %q", legacyCat.modelsDevETag)
+	}
+}
+
+func TestSyncModelsDevCacheWriteFailureKeepsOldMemoryAndETag(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		etag = `"v1"`
+		body = `{"openai":{"models":{"stable-v1":{"cost":{"input":1,"output":2}}}}}`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cat := NewCatalog(nil)
+	cat.cfg = config.PricingConfig{Enabled: true, ModelsDevURL: srv.URL, DataDir: dir}
+	cat.client = srv.Client()
+
+	if err := cat.syncModelsDev(context.Background()); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	if p := cat.Resolve("stable-v1"); p.InputPricePerToken != 1e-6 || cat.modelsDevETag != `"v1"` {
+		t.Fatalf("after v1: p=%+v etag=%q", p, cat.modelsDevETag)
+	}
+
+	// 模拟缓存落盘失败：把 etag 目标路径替换成非空目录，使 rename 失败
+	etagPath := filepath.Join(dir, modelsDevETagFile)
+	if err := os.Remove(etagPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(etagPath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	etag = `"v2"`
+	body = `{"openai":{"models":{"broken-v2":{"cost":{"input":9,"output":18}}}}}`
+	mu.Unlock()
+
+	if err := cat.syncModelsDev(context.Background()); err == nil {
+		t.Fatal("expected cache write error")
+	}
+	// 写缓存失败后：内存索引与内存 ETag 均保持旧版本 v1，且盘上缓存已回滚为 v1
+	if p := cat.Resolve("stable-v1"); p.InputPricePerToken != 1e-6 {
+		t.Fatalf("old model lost after cache write failure: %+v", p)
+	}
+	if _, ok := cat.Lookup("broken-v2"); ok {
+		t.Fatal("new model must not be loaded into memory when cache write fails")
+	}
+	if cat.modelsDevETag != `"v1"` {
+		t.Fatalf("memory etag changed on write failure: got %q, want \"v1\"", cat.modelsDevETag)
+	}
+	diskCache, err := os.ReadFile(filepath.Join(dir, modelsDevCacheFile))
+	if err != nil || !strings.Contains(string(diskCache), "stable-v1") || strings.Contains(string(diskCache), "broken-v2") {
+		t.Fatalf("disk cache not rolled back: %s err=%v", diskCache, err)
 	}
 }

@@ -1443,7 +1443,7 @@ export function DefaultsPriceDialog({
         <DialogHeader className="shrink-0">
           <DialogTitle>系统默认价</DialogTitle>
           <DialogDescription>
-            官方参考价（models.dev 优先，缺失字段与图片类模型由 LiteLLM 补，最后是硬编码回退，只读）。可将一行「用作覆盖」填入表单后保存。
+            官方参考价（models.dev 优先，缺失字段与图片类模型由 LiteLLM 补，最后是硬编码回退，只读）。「用作覆盖」会复制基础单价、1h/12h 缓存写入价与推理单价；长上下文分档、Priority 专属价、图片输出 token 价及非 Token 计费档位无法完整复制到覆盖表，保存前请按需核对补全。
             {!defaultsLoading && defaultPrices.length > 0
               ? ` 当前 ${defaultPrices.length} 条。`
               : null}
@@ -1482,34 +1482,62 @@ export function DefaultsPriceDialog({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {defaultPrices.map((p) => (
-                  <TableRow key={p.model_name}>
-                    <TableCell className="text-xs font-medium">{p.model_name}</TableCell>
-                    <TableCell className="text-xs tabular-nums">
-                      {perTokenToMTok(p.input_price_per_token)}
-                    </TableCell>
-                    <TableCell className="text-xs tabular-nums">
-                      {perTokenToMTok(p.output_price_per_token)}
-                    </TableCell>
-                    <TableCell className="text-xs tabular-nums">
-                      {perTokenToMTok(p.cache_creation_price_per_token)} /{" "}
-                      {perTokenToMTok(p.cache_read_price_per_token)}
-                    </TableCell>
-                    <TableCell className="text-[11px] text-muted-foreground">
-                      {p.source}
-                      {p.context_tier_count > 0 ? " · 长上下文分档" : null}
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => onApplyDefault(p)}
-                      >
-                        用作覆盖
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {defaultPrices.map((p) => {
+                  const hasPriority =
+                    (p.input_price_per_token_priority ?? 0) > 0 ||
+                    (p.output_price_per_token_priority ?? 0) > 0 ||
+                    (p.cache_creation_price_per_token_priority ?? 0) > 0 ||
+                    (p.cache_read_price_per_token_priority ?? 0) > 0
+                  const hasLongContext =
+                    (p.long_context_input_threshold ?? 0) > 0 &&
+                    ((p.long_context_input_multiplier ?? 0) > 1 ||
+                      (p.long_context_output_multiplier ?? 0) > 1)
+                  const extras: string[] = []
+                  if ((p.cache_creation_1h_price_per_token ?? 0) > 0) {
+                    extras.push(`1h写 $${perTokenToMTok(p.cache_creation_1h_price_per_token ?? 0)}`)
+                  }
+                  if ((p.reasoning_price_per_token ?? 0) > 0) {
+                    extras.push(`推理 $${perTokenToMTok(p.reasoning_price_per_token ?? 0)}`)
+                  }
+                  if (p.context_tier_count > 0) {
+                    extras.push("长上下文分档")
+                  } else if (hasLongContext) {
+                    extras.push("长上下文加价")
+                  }
+                  if (hasPriority) extras.push("Priority 价")
+                  if ((p.image_output_price_per_token ?? 0) > 0) extras.push("图片 token 价")
+                  if (p.billing_mode && p.billing_mode !== "token") {
+                    extras.push(`非 token (${p.billing_mode})`)
+                  }
+                  return (
+                    <TableRow key={p.model_name}>
+                      <TableCell className="text-xs font-medium">{p.model_name}</TableCell>
+                      <TableCell className="text-xs tabular-nums">
+                        {perTokenToMTok(p.input_price_per_token)}
+                      </TableCell>
+                      <TableCell className="text-xs tabular-nums">
+                        {perTokenToMTok(p.output_price_per_token)}
+                      </TableCell>
+                      <TableCell className="text-xs tabular-nums">
+                        {perTokenToMTok(p.cache_creation_price_per_token)} /{" "}
+                        {perTokenToMTok(p.cache_read_price_per_token)}
+                      </TableCell>
+                      <TableCell className="text-[11px] text-muted-foreground">
+                        {p.source}
+                        {extras.length > 0 ? ` · ${extras.join(" · ")}` : null}
+                      </TableCell>
+                      <TableCell>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => onApplyDefault(p)}
+                        >
+                          用作覆盖
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
                 {defaultPrices.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={6} className="text-center text-muted-foreground">

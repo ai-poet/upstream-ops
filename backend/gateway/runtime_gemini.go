@@ -6,15 +6,22 @@
 package gateway
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+)
+
+const (
+	geminiDefaultPageSize = 50
+	geminiMaxPageSize     = 1000
 )
 
 var geminiModelSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-]*$`)
@@ -128,14 +135,11 @@ func (rt *Runtime) handleGeminiCountTokens(c *gin.Context, model string) {
 
 // routeUpstreamKind 路由（含直连 provider 默认）解析出的上游协议。
 func routeUpstreamKind(route *storage.GatewayRoute, target *upstreamTarget, inbound protocolKind, upstreamModel string) protocolKind {
-	routeProto := normalizeUpstreamProtocol(route.UpstreamProtocol)
-	if route.NormalizeSourceKind() == storage.GatewayRouteSourceProvider &&
-		routeProto == storage.GatewayUpstreamProtocolAuto && target != nil && target.Provider != nil {
-		if p := normalizeProviderProtocol(target.Provider.UpstreamProtocol); p != storage.GatewayUpstreamProtocolAuto {
-			routeProto = p
-		}
+	var provider *storage.GatewayProvider
+	if target != nil {
+		provider = target.Provider
 	}
-	return protocol.ResolveUpstream(routeProto, inbound, upstreamModel)
+	return protocol.ResolveUpstream(routeUpstreamProtocol(route, provider), inbound, upstreamModel)
 }
 
 // geminiPassthroughCapable 路由能否接 Gemini 原生透传（embedContent / cachedContents 等）：
@@ -161,7 +165,8 @@ func (rt *Runtime) geminiPassthroughCapable(route *storage.GatewayRoute, upstrea
 	return false
 }
 
-// HandleGeminiModels GET /v1beta/models 与 /v1beta/models/{model}
+// HandleGeminiModels GET /v1beta/models 与 /v1beta/models/{model}：始终返回 Gemini 格式。
+// 列表与 /v1/models 同源（按组 models_mode 聚合）；带 pageSize 时分页并返回无状态 nextPageToken。
 func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
 	_ = ensureGatewayRequestID(c)
 	auth, err := rt.Authenticate(c)
@@ -169,33 +174,102 @@ func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
 		writeError(c, protocol.KindGemini, authError(err.Error()))
 		return
 	}
+	rt.touchKey(auth.Key.ID, time.Now())
 	ids, err := rt.groupModelIDs(c, auth.Group)
 	if err != nil {
 		writeError(c, protocol.KindGemini, newGatewayError(http.StatusInternalServerError, "api_error", err.Error()))
 		return
 	}
-	describe := func(id string) gin.H {
-		return gin.H{
-			"name":                       "models/" + id,
-			"baseModelId":                id,
-			"version":                    "001",
-			"displayName":                id,
-			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
-		}
-	}
-	if want, _ := parseGeminiModelAction(c.Param("model")); want != "" {
-		for _, id := range ids {
-			if id == want {
-				c.JSON(http.StatusOK, describe(id))
+
+	if rawName := strings.Trim(c.Param("model"), "/"); rawName != "" {
+		id := protocol.GeminiModelID(rawName)
+		for _, m := range ids {
+			if m == id {
+				c.JSON(http.StatusOK, geminiModelObject(m))
 				return
 			}
 		}
-		writeError(c, protocol.KindGemini, newGatewayError(http.StatusNotFound, "not_found_error", fmt.Sprintf("model %q not found", want)))
+		// 兼容推理后缀（如 gemini-2.5-flash(high)）：按剥离后缀后的基础模型查找
+		if base, intent := protocol.ParseReasoningSuffix(id); intent.IsSet() {
+			for _, m := range ids {
+				if m == base {
+					obj := geminiModelObject(id)
+					obj["baseModelId"] = m
+					c.JSON(http.StatusOK, obj)
+					return
+				}
+			}
+		}
+		writeError(c, protocol.KindGemini, newGatewayError(http.StatusNotFound, "not_found_error", fmt.Sprintf("model %q not found", id)))
 		return
 	}
-	models := make([]gin.H, 0, len(ids))
-	for _, id := range ids {
-		models = append(models, describe(id))
+
+	start := 0
+	if token := strings.TrimSpace(c.Query("pageToken")); token != "" {
+		n, ok := decodeGeminiPageToken(token)
+		if !ok || n > len(ids) {
+			writeError(c, protocol.KindGemini, newGatewayError(http.StatusBadRequest, "invalid_request_error", "invalid pageToken"))
+			return
+		}
+		start = n
 	}
-	c.JSON(http.StatusOK, gin.H{"models": models})
+	end := len(ids)
+	// 不带 pageSize 时一次返回全部（多数兼容客户端不翻页）；带了则按 Gemini 规则：0 取默认 50，上限 1000
+	if raw := strings.TrimSpace(c.Query("pageSize")); raw != "" {
+		size, convErr := strconv.Atoi(raw)
+		if convErr != nil || size < 0 {
+			writeError(c, protocol.KindGemini, newGatewayError(http.StatusBadRequest, "invalid_request_error", "invalid pageSize"))
+			return
+		}
+		if size == 0 {
+			size = geminiDefaultPageSize
+		}
+		if size > geminiMaxPageSize {
+			size = geminiMaxPageSize
+		}
+		if start+size < end {
+			end = start + size
+		}
+	}
+
+	models := make([]gin.H, 0, end-start)
+	for _, m := range ids[start:end] {
+		models = append(models, geminiModelObject(m))
+	}
+	resp := gin.H{"models": models}
+	if end < len(ids) {
+		resp["nextPageToken"] = encodeGeminiPageToken(end)
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func geminiModelObject(id string) gin.H {
+	return gin.H{
+		"name":                       "models/" + id,
+		"baseModelId":                id,
+		"version":                    "001",
+		"displayName":                id,
+		"description":                id,
+		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
+	}
+}
+
+func encodeGeminiPageToken(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte("offset:" + strconv.Itoa(offset)))
+}
+
+func decodeGeminiPageToken(token string) (int, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return 0, false
+	}
+	value, ok := strings.CutPrefix(string(raw), "offset:")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }

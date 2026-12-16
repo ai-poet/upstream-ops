@@ -53,6 +53,13 @@ func TestSyncNow(t *testing.T) {
 			_, _ = w.Write(body)
 		case "/prices.sha256":
 			_, _ = fmt.Fprintf(w, "%x  prices.json\n", sha256.Sum256(body))
+		case "/modelsdev.json":
+			if r.Header.Get("If-None-Match") == `"md-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"md-v1"`)
+			_, _ = w.Write([]byte(testModelsDevBody))
 		default:
 			http.NotFound(w, r)
 		}
@@ -64,6 +71,7 @@ func TestSyncNow(t *testing.T) {
 		Enabled:                  true,
 		RemoteURL:                server.URL + "/prices.json",
 		HashURL:                  server.URL + "/prices.sha256",
+		ModelsDevURL:             server.URL + "/modelsdev.json",
 		DataDir:                  t.TempDir(),
 		HashCheckIntervalMinutes: 60,
 	}, nil)

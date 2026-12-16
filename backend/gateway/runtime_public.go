@@ -144,12 +144,19 @@ func (rt *Runtime) groupModelsPayload(c *gin.Context, group *storage.GatewayGrou
 					label = target.Provider.Name
 				}
 				ch = &storage.Channel{
-					Name:    label,
-					SiteURL: target.BaseURL,
+					Name:         label,
+					SiteURL:      target.BaseURL,
+					ProxyEnabled: target.Provider != nil && target.Provider.ProxyEnabled,
 				}
 			}
-			// 拉模型：组+路由 UA，空则默认 UA（与模型测试一致；转发仍透传客户端）
-			models, err := rt.fetchUpstreamModels(c.Request.Context(), ch, target.APIKey, rt.resolveAdminUserAgent(group, &route))
+			// 拉模型：组+路由 UA，空则默认 UA（与模型测试一致；转发仍透传客户端）；按路由协议决定走 /v1beta/models 还是 /v1/models
+			models, err := rt.fetchUpstreamModelsForProtocol(
+				c.Request.Context(),
+				ch,
+				target.APIKey,
+				rt.resolveAdminUserAgent(group, &route),
+				routeUpstreamProtocol(&route, target.Provider),
+			)
 			// 转发模型里写明的模型总是列出（上游 /v1/models 不列、或拉取失败也一样）
 			for _, m := range exactSupportedModels(&route) {
 				add(m)

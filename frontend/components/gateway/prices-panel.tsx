@@ -55,6 +55,7 @@ type PricesPanelProps = {
   editingPrice: ModelPriceOverride | null
   priceForm: PriceFormState
   setPriceForm: (form: PriceFormState) => void
+  priceOverrideNotice?: string | null
   onPriceDialogOpenChange: (open: boolean) => void
   onCreatePrice: () => void
   onSavePrice: () => void
@@ -336,6 +337,7 @@ export function PricesPanel({
   editingPrice,
   priceForm,
   setPriceForm,
+  priceOverrideNotice,
   onPriceDialogOpenChange,
   onCreatePrice,
   onSavePrice,
@@ -461,6 +463,12 @@ export function PricesPanel({
           </DialogHeader>
 
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pr-0.5">
+            {priceOverrideNotice ? (
+              <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+                <span>{priceOverrideNotice}</span>
+              </div>
+            ) : null}
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label>模型名</Label>

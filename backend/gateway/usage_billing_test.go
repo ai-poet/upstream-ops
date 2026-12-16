@@ -134,6 +134,9 @@ func TestE2E_AnthropicOneHourCacheWritePricing(t *testing.T) {
 	if math.Abs(got.CacheCreationCost-want) > 1e-12 {
 		t.Fatalf("cache creation cost = %v, want %v (5m %v / 1h %v per token)", got.CacheCreationCost, want, price.CacheCreationPricePerToken, price.CacheCreation1hPricePerToken)
 	}
+	if math.Abs(got.CacheCreation1hPricePerToken-price.CacheCreation1hPricePerToken) > 1e-12 || got.CacheCreation12hPricePerToken != 0 {
+		t.Fatalf("1h cache price snapshot = 1h:%v 12h:%v, want 1h:%v", got.CacheCreation1hPricePerToken, got.CacheCreation12hPricePerToken, price.CacheCreation1hPricePerToken)
+	}
 }
 
 // 失败的尝试不收费：按张计费的模型失败一次再成功，只记成功那次的费用，统计合计与密钥已用额度一致。
@@ -332,13 +335,45 @@ func TestE2E_ExtendedUsageLogSnapshotsAndEndpointTruncation(t *testing.T) {
 		t.Fatalf("buckets = in:%d 30m:%d 12h:%d", u.InputTokens, u.CacheCreation30mTokens, u.CacheCreation12hTokens)
 	}
 	if math.Abs(u.InputPricePerToken-1e-6) > 1e-12 || math.Abs(u.OutputPricePerToken-2e-6) > 1e-12 ||
-		math.Abs(u.CacheReadPricePerToken-0.2e-6) > 1e-12 || math.Abs(u.CacheCreationPricePerToken-1.5e-6) > 1e-12 {
-		t.Fatalf("unit prices = in:%v out:%v cr:%v cc:%v", u.InputPricePerToken, u.OutputPricePerToken, u.CacheReadPricePerToken, u.CacheCreationPricePerToken)
+		math.Abs(u.CacheReadPricePerToken-0.2e-6) > 1e-12 || math.Abs(u.CacheCreationPricePerToken-1.5e-6) > 1e-12 ||
+		math.Abs(u.ReasoningPricePerToken-4e-6) > 1e-12 || math.Abs(u.CacheCreation12hPricePerToken-3e-6) > 1e-12 ||
+		u.CacheCreation1hPricePerToken != 0 || u.ImageOutputPricePerToken != 0 {
+		t.Fatalf("unit prices = in:%v out:%v cr:%v cc:%v reason:%v img:%v cc1h:%v cc12h:%v",
+			u.InputPricePerToken, u.OutputPricePerToken, u.CacheReadPricePerToken, u.CacheCreationPricePerToken,
+			u.ReasoningPricePerToken, u.ImageOutputPricePerToken, u.CacheCreation1hPricePerToken, u.CacheCreation12hPricePerToken)
 	}
 	// total = (500*1e-6 + (200*2e-6 + 300*4e-6) + 200*0.2e-6 + (100*1.5e-6 + 200*3e-6)) * 1.5
 	wantTotal := (500*1e-6 + 200*2e-6 + 300*4e-6 + 200*0.2e-6 + 100*1.5e-6 + 200*3e-6) * 1.5
 	if math.Abs(u.TotalCost-wantTotal) > 1e-12 {
 		t.Fatalf("total = %v, want %v", u.TotalCost, wantTotal)
+	}
+
+	// 图片输出 token 的单价快照也落库（无图片专属价时回退输出价，有图片输出 token 时非 0）
+	upImg := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":300,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":258},{"modality":"TEXT","tokenCount":42}]}}`)
+	})
+	hImg := newE2E(t, nil, e2eRouteSpec{Upstream: upImg, Protocol: "gemini"})
+	imgPrices := storage.NewModelPriceOverrides(openGatewayTestDB(t))
+	if err := imgPrices.Upsert(&storage.ModelPriceOverride{
+		ModelName:           "gemini-img-snap",
+		BillingMode:         "token",
+		InputPricePerToken:  1e-6,
+		OutputPricePerToken: 5e-6,
+		Enabled:             true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hImg.svc.Pricing = pricing.NewCatalog(imgPrices)
+	if wImg := hImg.do(http.MethodPost, "/v1beta/models/gemini-img-snap:generateContent",
+		`{"contents":[{"role":"user","parts":[{"text":"draw"}]}]}`,
+		map[string]string{"x-goog-api-key": hImg.key}); wImg.Code != http.StatusOK {
+		t.Fatalf("gemini img status=%d body=%s", wImg.Code, wImg.Body.String())
+	}
+	uImg := latestUsage(t, hImg)
+	if uImg.ImageOutputTokens != 258 || math.Abs(uImg.ImageOutputPricePerToken-5e-6) > 1e-12 ||
+		math.Abs(uImg.ImageOutputCost-258*5e-6) > 1e-12 {
+		t.Fatalf("image output snapshot = tokens:%d price:%v cost:%v", uImg.ImageOutputTokens, uImg.ImageOutputPricePerToken, uImg.ImageOutputCost)
 	}
 
 	// 长 Gemini 端点截断至 <= 128 字符（usageEndpointMaxRunes=127 + 省略号）

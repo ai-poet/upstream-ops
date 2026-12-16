@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/config"
 )
 
 // models.dev（https://models.dev，MIT，见 models_dev_LICENSE）是网关统一的官方参考价来源。
@@ -181,99 +183,229 @@ func (c *Catalog) loadModelsDev(body []byte) (map[string]modelsDevProvider, erro
 	return providers, nil
 }
 
-func (c *Catalog) modelsDevCachePath() string {
-	c.runMu.Lock()
-	dir := c.cfg.DataDir
-	c.runMu.Unlock()
-	return filepath.Join(dir, modelsDevCacheFile)
+type modelsDevETagMeta struct {
+	URL  string `json:"url"`
+	ETag string `json:"etag"`
 }
 
-func (c *Catalog) modelsDevETagPath() string {
-	c.runMu.Lock()
-	dir := c.cfg.DataDir
-	c.runMu.Unlock()
-	return filepath.Join(dir, modelsDevETagFile)
+func parseModelsDevETagFile(raw []byte) (meta modelsDevETagMeta, structured bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return modelsDevETagMeta{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed modelsDevETagMeta
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			parsed.URL = strings.TrimSpace(parsed.URL)
+			parsed.ETag = strings.TrimSpace(parsed.ETag)
+			return parsed, true
+		}
+	}
+	return modelsDevETagMeta{ETag: trimmed}, false
 }
 
-// loadModelsDevCached 读取上次同步落盘的裁剪数据与 ETag。
-func (c *Catalog) loadModelsDevCached() error {
-	body, err := os.ReadFile(c.modelsDevCachePath())
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := c.loadModelsDev(body); err != nil {
-		return fmt.Errorf("parse cached models.dev prices: %w", err)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	if etag, err := os.ReadFile(c.modelsDevETagPath()); err == nil {
-		c.mu.Lock()
-		c.modelsDevETag = strings.TrimSpace(string(etag))
-		c.mu.Unlock()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
 	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
-// syncModelsDev 条件请求 models.dev：304 不动；200 解析成功后热替换并落盘裁剪数据。
+// loadModelsDevCached 读取上次同步落盘的裁剪数据与 ETag（校验来源 URL 元数据，不匹配时不复用旧缓存与旧 ETag）。
+func (c *Catalog) loadModelsDevCached() error {
+	c.runMu.Lock()
+	cfg := c.cfg
+	c.runMu.Unlock()
+
+	targetURL := strings.TrimSpace(cfg.ModelsDevURL)
+	dataDir := cfg.DataDir
+	cachePath := filepath.Join(dataDir, modelsDevCacheFile)
+	etagPath := filepath.Join(dataDir, modelsDevETagFile)
+
+	var (
+		meta       modelsDevETagMeta
+		structured bool
+		hasETag    bool
+	)
+	if rawETag, err := os.ReadFile(etagPath); err == nil {
+		meta, structured = parseModelsDevETagFile(rawETag)
+		hasETag = true
+	}
+
+	if structured {
+		// 新格式含来源 URL：URL 变化时不复用旧缓存索引与旧 ETag
+		if targetURL != "" && meta.URL != targetURL {
+			c.mu.Lock()
+			c.modelsDevETag = ""
+			c.modelsDevETagURL = ""
+			c.modelsDevCacheDir = ""
+			c.mu.Unlock()
+			return nil
+		}
+	} else if targetURL != "" && targetURL != config.DefaultModelsDevURL {
+		// 旧纯文本 ETag 文件或无 URL 元数据：配置了非默认 URL 时不复用，防止跨来源污染
+		c.mu.Lock()
+		c.modelsDevETag = ""
+		c.modelsDevETagURL = ""
+		c.modelsDevCacheDir = ""
+		c.mu.Unlock()
+		return nil
+	}
+
+	body, err := os.ReadFile(cachePath)
+	if err != nil {
+		c.mu.Lock()
+		c.modelsDevETag = ""
+		c.modelsDevETagURL = ""
+		c.modelsDevCacheDir = ""
+		c.mu.Unlock()
+		return err
+	}
+	providers, err := trimModelsDev(body)
+	if err != nil {
+		return fmt.Errorf("parse cached models.dev prices: %w", err)
+	}
+	index := buildModelsDevIndex(providers)
+
+	c.mu.Lock()
+	c.modelsDev = index
+	if structured && hasETag && meta.URL == targetURL {
+		c.modelsDevETag = meta.ETag
+		c.modelsDevETagURL = targetURL
+		c.modelsDevCacheDir = dataDir
+	} else {
+		// 向后兼容旧纯文本 ETag 文件：缓存可加载，但不复用未绑定 URL 的旧 ETag（下次同步自动升级为 JSON 元数据）
+		c.modelsDevETag = ""
+		c.modelsDevETagURL = ""
+		c.modelsDevCacheDir = ""
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// syncModelsDev 条件请求 models.dev：304 不动；200 解析并原子落盘成功后才热替换内存索引与 ETag。
 func (c *Catalog) syncModelsDev(parent context.Context) error {
 	c.runMu.Lock()
 	cfg, client := c.cfg, c.client
 	c.runMu.Unlock()
-	if !cfg.Enabled || strings.TrimSpace(cfg.ModelsDevURL) == "" || client == nil {
-		return nil
+	_, err := c.syncModelsDevWithClient(parent, cfg, client)
+	return err
+}
+
+func (c *Catalog) syncModelsDevWithClient(parent context.Context, cfg config.PricingConfig, client *http.Client) (bool, error) {
+	c.modelsDevSyncMu.Lock()
+	defer c.modelsDevSyncMu.Unlock()
+
+	targetURL := strings.TrimSpace(cfg.ModelsDevURL)
+	if !cfg.Enabled || targetURL == "" || client == nil {
+		return false, nil
 	}
+
+	// 来源 URL 或缓存目录变化时，不复用内存中的旧 ETag
+	c.mu.Lock()
+	if c.modelsDevETagURL != targetURL || c.modelsDevCacheDir != cfg.DataDir {
+		c.modelsDevETag = ""
+		c.modelsDevETagURL = ""
+		c.modelsDevCacheDir = ""
+	}
+	etag := c.modelsDevETag
+	c.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.ModelsDevURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
-	c.mu.RLock()
-	etag := c.modelsDevETag
-	c.mu.RUnlock()
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		return nil
+		return false, nil
 	case http.StatusOK:
 	default:
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return false, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, modelsDevMaxBytes+1))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(body) > modelsDevMaxBytes {
-		return fmt.Errorf("response exceeds %d bytes", modelsDevMaxBytes)
+		return false, fmt.Errorf("response exceeds %d bytes", modelsDevMaxBytes)
 	}
-	providers, err := c.loadModelsDev(body)
+	providers, err := trimModelsDev(body)
 	if err != nil {
-		return fmt.Errorf("parse models.dev: %w", err)
+		return false, fmt.Errorf("parse models.dev: %w", err)
 	}
-	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
-	c.mu.Lock()
-	c.modelsDevETag = newETag
-	c.mu.Unlock()
-
+	index := buildModelsDevIndex(providers)
 	trimmed, err := json.Marshal(providers)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		return fmt.Errorf("create pricing cache directory: %w", err)
+	newETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	metaBytes, err := json.Marshal(modelsDevETagMeta{URL: targetURL, ETag: newETag})
+	if err != nil {
+		return false, err
 	}
-	if err := os.WriteFile(filepath.Join(cfg.DataDir, modelsDevCacheFile), trimmed, 0o644); err != nil {
-		return fmt.Errorf("write models.dev cache: %w", err)
+	metaBytes = append(metaBytes, '\n')
+
+	cachePath := filepath.Join(cfg.DataDir, modelsDevCacheFile)
+	etagPath := filepath.Join(cfg.DataDir, modelsDevETagFile)
+	prevCache, prevCacheErr := os.ReadFile(cachePath)
+
+	// 先原子写缓存与 ETag 元数据，全部成功后再替换内存索引与 ETag，确保盘上缓存与内存一致。
+	if err := writeFileAtomic(cachePath, trimmed, 0o644); err != nil {
+		return false, fmt.Errorf("write models.dev cache: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.DataDir, modelsDevETagFile), []byte(newETag+"\n"), 0o644); err != nil {
-		return fmt.Errorf("write models.dev etag: %w", err)
+	if err := writeFileAtomic(etagPath, metaBytes, 0o644); err != nil {
+		if prevCacheErr == nil {
+			_ = writeFileAtomic(cachePath, prevCache, 0o644)
+		} else if errors.Is(prevCacheErr, os.ErrNotExist) {
+			_ = os.Remove(cachePath)
+		}
+		return false, fmt.Errorf("write models.dev etag: %w", err)
 	}
-	return nil
+
+	c.mu.Lock()
+	c.modelsDev = index
+	c.modelsDevETag = newETag
+	c.modelsDevETagURL = targetURL
+	c.modelsDevCacheDir = cfg.DataDir
+	c.mu.Unlock()
+	return true, nil
 }
 
 // lookupModelsDev 调用方须持有 c.mu 读锁。
