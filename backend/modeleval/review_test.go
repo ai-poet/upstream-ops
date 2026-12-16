@@ -1,10 +1,12 @@
 package modeleval
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/notify"
@@ -462,6 +464,161 @@ func TestReview_OlderRunClearsReviewNotifiedWithoutOverwritingNewerState(t *test
 	env.runPlan(t, p.ID)
 	if countEvents(env.notifier.events(), storage.EventModelEvalReviewPending) != 2 {
 		t.Fatalf("run3 should notify review_pending again: %v", env.notifier.events())
+	}
+}
+
+func TestReview_ConcurrentReviewsKeepRunCountsConsistent(t *testing.T) {
+	env := newTestEnv(t)
+	pel := env.caseByKey(t, PelicanCaseKey)
+	p := env.plan(t, PlanInput{Name: "concurrent-review", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{pel.ID},
+		Protocols: []string{ProtocolChat}, Repeat: 4, Concurrency: 2,
+	}, NotifyPolicy: NotifyOnChange})
+
+	env.upstream.set(validPelicanHTML, 50)
+	run, results := env.runPlan(t, p.ID)
+	if len(results) != 4 || run.PendingReview != 4 || run.Done != 4 {
+		t.Fatalf("initial run=%+v len=%d", run, len(results))
+	}
+	origIn, origOut, origCost := run.InputTokens, run.OutputTokens, run.ActualCost
+
+	// 4 个 goroutine 并发复核同一运行的 4 条结果（2 通过 + 2 失败），原子 RecountRun 必须保证最终计数准确
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, r := range results {
+		wg.Add(1)
+		passed := i%2 == 0
+		go func(id uint, pass bool) {
+			defer wg.Done()
+			<-start
+			if _, err := env.runner.Review(id, ReviewInput{Passed: pass}, "alice"); err != nil {
+				t.Errorf("Review(%d) err: %v", id, err)
+			}
+		}(r.ID, passed)
+	}
+	close(start)
+	wg.Wait()
+
+	got, err := env.store.FindRun(run.ID)
+	must(t, err)
+	if got.Done != 4 || got.Passed != 2 || got.Failed != 2 || got.PendingReview != 0 ||
+		got.InputTokens != origIn || got.OutputTokens != origOut || !closeTo(got.ActualCost, origCost) {
+		t.Fatalf("after concurrent reviews: run=%+v (want done=4 passed=2 failed=2 pending=0 in=%d out=%d cost=%v)",
+			got, origIn, origOut, origCost)
+	}
+
+	// 并发交错：一边撤销第 0 条（pass→pending_review），一边撤销第 1 条（fail→pending_review）
+	start2 := make(chan struct{})
+	for _, id := range []uint{results[0].ID, results[1].ID} {
+		wg.Add(1)
+		go func(rid uint) {
+			defer wg.Done()
+			<-start2
+			if _, err := env.runner.UndoReview(rid); err != nil {
+				t.Errorf("UndoReview(%d) err: %v", rid, err)
+			}
+		}(id)
+	}
+	close(start2)
+	wg.Wait()
+
+	got, err = env.store.FindRun(run.ID)
+	must(t, err)
+	if got.Done != 4 || got.Passed != 1 || got.Failed != 1 || got.PendingReview != 2 {
+		t.Fatalf("after concurrent undo: run=%+v", got)
+	}
+}
+
+type hookNotifier struct {
+	inner   Notifier
+	onEvent func(notify.Message)
+}
+
+func (h *hookNotifier) Dispatch(ctx context.Context, msg notify.Message) error {
+	if h.onEvent != nil {
+		h.onEvent(msg)
+	}
+	if h.inner != nil {
+		return h.inner.Dispatch(ctx, msg)
+	}
+	return nil
+}
+
+func TestReview_RejectedDuringAfterPlanRunUntilTerminal(t *testing.T) {
+	env := newTestEnv(t)
+	pel := env.caseByKey(t, PelicanCaseKey)
+	p := env.plan(t, PlanInput{Name: "after-plan-order", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"test-model"}, CaseIDs: []uint{pel.ID},
+		Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyOnChange})
+
+	inAfterPlanRun := make(chan struct{})
+	releaseAfterPlanRun := make(chan struct{})
+	var once sync.Once
+	env.runner.notifier = &hookNotifier{
+		inner: env.notifier,
+		onEvent: func(msg notify.Message) {
+			if msg.Event == storage.EventModelEvalReviewPending {
+				once.Do(func() {
+					close(inAfterPlanRun)
+					<-releaseAfterPlanRun
+				})
+			}
+		},
+	}
+
+	env.upstream.set(validPelicanHTML, 50)
+	run, err := env.runner.StartPlan(p, storage.ModelEvalTriggerManual)
+	must(t, err)
+
+	// 等待执行进入 afterPlanRun（已写序列状态、正在发通知，但尚未写运行终态）
+	<-inAfterPlanRun
+
+	cur, err := env.store.FindRun(run.ID)
+	must(t, err)
+	if cur.Status != storage.ModelEvalRunRunning || cur.FinishedAt != nil {
+		t.Fatalf("during afterPlanRun, run must still be active (running): %+v", cur)
+	}
+	results, err := env.store.ListResults(run.ID)
+	must(t, err)
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	st, err := env.store.FindSeriesState(results[0].SeriesKey)
+	must(t, err)
+	if st == nil || st.LastRunID != run.ID || !st.ReviewNotified {
+		t.Fatalf("afterPlanRun should have written SeriesState before finalizing run: %+v", st)
+	}
+	// afterPlanRun 期间复核必须返回 ErrReviewConflict（409），不能与结算并发修改序列状态
+	if _, err := env.runner.Review(results[0].ID, ReviewInput{Passed: true}, "alice"); !errors.Is(err, storage.ErrReviewConflict) {
+		t.Fatalf("Review during afterPlanRun err = %v, want ErrReviewConflict", err)
+	}
+	if _, err := env.runner.UndoReview(results[0].ID); !errors.Is(err, storage.ErrReviewConflict) {
+		t.Fatalf("UndoReview during afterPlanRun err = %v, want ErrReviewConflict", err)
+	}
+
+	// 放行 afterPlanRun 后，execute 写入终态并完成
+	close(releaseAfterPlanRun)
+	final := env.waitRun(t, run.ID)
+	if final.Status != storage.ModelEvalRunSucceeded || final.FinishedAt == nil {
+		t.Fatalf("final run = %+v", final)
+	}
+
+	// 终态落库后复核正常生效
+	reviewed, err := env.runner.Review(results[0].ID, ReviewInput{Passed: true, Score: ptrInt(5)}, "alice")
+	must(t, err)
+	if reviewed.Status != storage.ModelEvalResultPass {
+		t.Fatalf("reviewed = %+v", reviewed)
+	}
+	afterRun, err := env.store.FindRun(run.ID)
+	must(t, err)
+	if afterRun.Passed != 1 || afterRun.PendingReview != 0 {
+		t.Fatalf("after review run = %+v", afterRun)
+	}
+	stAfter, err := env.store.FindSeriesState(results[0].SeriesKey)
+	must(t, err)
+	if stAfter == nil || stAfter.LastStatus != seriesPass || stAfter.ReviewNotified {
+		t.Fatalf("series after review = %+v", stAfter)
 	}
 }
 

@@ -473,19 +473,26 @@ func TestRunner_DailyBudgetReservationConcurrentPlansAndCancelRollover(t *testin
 	if totalRuns != 1 {
 		t.Fatalf("total runs = %d, want 1", totalRuns)
 	}
-	// Prepare（估价 API）应把在跑的预留计入 DailySpentUSD 与 ExceedsDaily
+	// Prepare（估价 API）应将已用与在途预留分开统计，并在 ExceedsDaily 中计入两者之和
 	prep, err := env.runner.Prepare(SpecFromPlan(p2))
 	must(t, err)
-	if !prep.Estimate.ExceedsDaily || !closeTo(prep.Estimate.DailySpentUSD, 0.6) {
+	if !prep.Estimate.ExceedsDaily || !closeTo(prep.Estimate.DailySpentUSD, 0) || !closeTo(prep.Estimate.DailyReservedUSD, 0.6) {
 		t.Fatalf("prepare estimate = %+v", prep.Estimate)
 	}
 
-	// 取消在跑的 run 后预留必须释放，另一个计划可立即启动
+	// 取消在跑的 run 后数据库预留随之释放，另一个计划可立即启动
 	_, err = env.runner.Cancel(started[0].ID)
 	must(t, err)
 	env.runner.Wait()
+	spentAfterCancel, reservedAfterCancel, err := env.store.DailyBudgetUsage(startOfDay(time.Now()), nextDay(time.Now()), 0)
+	must(t, err)
+	if !closeTo(spentAfterCancel, 0) || !closeTo(reservedAfterCancel, 0) {
+		t.Fatalf("after cancel usage = spent:%v reserved:%v, want 0/0", spentAfterCancel, reservedAfterCancel)
+	}
 
-	// 切到可控时钟测试跨日清零
+	// 切到可控时钟测试跨日行为：
+	// 1) 仍未结束的运行跨日保守保留预留；
+	// 2) 前一日已结束消费不计入次日 spent。
 	var nowMu sync.Mutex
 	curNow := time.Date(2026, 12, 16, 23, 59, 0, 0, time.Local)
 	env.runner.now = func() time.Time {
@@ -495,22 +502,348 @@ func TestRunner_DailyBudgetReservationConcurrentPlansAndCancelRollover(t *testin
 	}
 	runDay1, err := env.runner.StartPlan(p1, storage.ModelEvalTriggerManual)
 	must(t, err)
-	// 当日再启动 p2 被预留拦截
+	// 当日再启动 p2 被活跃预留拦截
 	if _, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual); err == nil {
-		t.Fatal("p2 should be blocked by day1 reservation")
+		t.Fatal("p2 should be blocked by day1 active reservation")
 	}
-	// 跨日到次日 00:01：旧日预留自动清零，p2 可启动；随后取消两个 run 释放无害
+	// 跨日到次日 00:01：runDay1 仍未结束，数据库级预留保守继续计入，p2 仍被拦
 	nowMu.Lock()
 	curNow = time.Date(2026, 12, 17, 0, 1, 0, 0, time.Local)
 	nowMu.Unlock()
+	if _, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual); err == nil {
+		t.Fatal("p2 should still be blocked while day1 run is active across midnight")
+	}
+	// 取消 runDay1 后释放预留，p2 立即允许启动
+	_, _ = env.runner.Cancel(runDay1.ID)
+	env.runner.Wait()
 	runDay2, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual)
 	must(t, err)
-	_, _ = env.runner.Cancel(runDay1.ID)
 	_, _ = env.runner.Cancel(runDay2.ID)
 	env.runner.Wait()
 
-	if rem := env.runner.reservedTotal(curNow); rem != 0 {
-		t.Fatalf("reservation leaked after cancel/finish: %v", rem)
+	// 写入昨日已完成消费 $0.8：在昨日拦截 p2($0.6)，推进到次日后昨日消费不再计入 spent，p2 放行
+	day1 := time.Date(2026, 12, 18, 22, 0, 0, 0, time.Local)
+	nowMu.Lock()
+	curNow = day1
+	nowMu.Unlock()
+	finishedRun := &storage.ModelEvalRun{Trigger: storage.ModelEvalTriggerManual, Status: storage.ModelEvalRunSucceeded, EstimatedCost: 0.8, ActualCost: 0.8, CreatedAt: day1}
+	must(t, env.store.CreateRun(finishedRun))
+	must(t, env.store.CreateResult(&storage.ModelEvalResult{
+		RunID: finishedRun.ID, CaseID: c.ID, CaseKey: c.Key, Model: "fixed-model", Protocol: ProtocolChat,
+		Status: storage.ModelEvalResultPass, ActualCost: 0.8, CreatedAt: day1,
+	}))
+	if _, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual); err == nil {
+		t.Fatal("p2 should be blocked by day1 spent $0.8")
+	}
+	nowMu.Lock()
+	curNow = time.Date(2026, 12, 19, 0, 1, 0, 0, time.Local)
+	nowMu.Unlock()
+	runNextDay, err := env.runner.StartPlan(p2, storage.ModelEvalTriggerManual)
+	must(t, err)
+	_, _ = env.runner.Cancel(runNextDay.ID)
+	env.runner.Wait()
+}
+
+func TestRunner_CrossInstanceDailyBudgetAndPlanBusy(t *testing.T) {
+	env := newTestEnv(t)
+	pricer := fakePricer{
+		"fixed-model": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.6},
+	}
+	env.runner.pricer = pricer
+	// 第二个完全独立的 Runner 实例，共享同一个 SQLite DB
+	runner2 := NewRunner(RunnerDeps{
+		Store:    storage.NewModelEvals(env.db),
+		Keys:     env.keys,
+		Invoker:  &Invoker{Handler: env.router, Usage: env.usage, UsageWait: time.Second},
+		Pricer:   pricer,
+		Notifier: env.notifier,
+		Log:      env.runner.log,
+	})
+	t.Cleanup(func() { runner2.Shutdown(5 * time.Second) })
+
+	must(t, env.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 1.0, MaxItemsPerRun: 50}))
+	c := env.customCase(t, "multi-inst", 10, false)
+	env.upstream.mu.Lock()
+	env.upstream.delay = 2 * time.Second
+	env.upstream.mu.Unlock()
+
+	p1 := env.plan(t, PlanInput{Name: "p1", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"fixed-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyNever})
+	p2 := env.plan(t, PlanInput{Name: "p2", RunSpec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"fixed-model"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+	}, NotifyPolicy: NotifyNever})
+
+	// 1) 两个独立 Runner 并发启动不同计划（共享每日预算 $1.0，每笔预估 $0.6）→ 只能成功 1 个
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var started []*storage.ModelEvalRun
+	var dailyErrs []*BudgetError
+	pairs := []struct {
+		r *Runner
+		p *storage.ModelEvalPlan
+	}{{env.runner, p1}, {runner2, p2}}
+	for _, pair := range pairs {
+		wg.Add(1)
+		go func(r *Runner, plan *storage.ModelEvalPlan) {
+			defer wg.Done()
+			<-start
+			run, err := r.StartPlan(plan, storage.ModelEvalTriggerManual)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				started = append(started, run)
+				return
+			}
+			var berr *BudgetError
+			if errors.As(err, &berr) && berr.Scope == "daily" {
+				dailyErrs = append(dailyErrs, berr)
+			} else {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}(pair.r, pair.p)
+	}
+	close(start)
+	wg.Wait()
+	if len(started) != 1 || len(dailyErrs) != 1 {
+		t.Fatalf("cross-instance daily budget: started=%d dailyErrs=%d", len(started), len(dailyErrs))
+	}
+	_, _ = env.runner.Cancel(started[0].ID)
+	_, _ = runner2.Cancel(started[0].ID)
+	env.runner.Wait()
+	runner2.Wait()
+
+	// 2) 两个独立 Runner 并发启动同一计划 → 仅一个成功，另一个返回 ErrPlanBusy（CreateRunWithBudget PlanBusy）
+	must(t, env.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 10.0, MaxItemsPerRun: 50}))
+	start2 := make(chan struct{})
+	var okCount, busyCount int32
+	var startedID uint
+	for _, r := range []*Runner{env.runner, runner2} {
+		wg.Add(1)
+		go func(r *Runner) {
+			defer wg.Done()
+			<-start2
+			run, err := r.StartPlan(p1, storage.ModelEvalTriggerManual)
+			switch {
+			case err == nil:
+				atomic.AddInt32(&okCount, 1)
+				mu.Lock()
+				startedID = run.ID
+				mu.Unlock()
+			case errors.Is(err, ErrPlanBusy):
+				atomic.AddInt32(&busyCount, 1)
+			default:
+				t.Errorf("unexpected err: %v", err)
+			}
+		}(r)
+	}
+	close(start2)
+	wg.Wait()
+	if okCount != 1 || busyCount != 1 {
+		t.Fatalf("cross-instance StartPlan same plan: ok=%d busy=%d", okCount, busyCount)
+	}
+	_, _ = env.runner.Cancel(startedID)
+	_, _ = runner2.Cancel(startedID)
+	env.runner.Wait()
+	runner2.Wait()
+}
+
+func TestRunner_DailyBudgetNoDoubleCountOnPartialSpend(t *testing.T) {
+	env := newTestEnv(t)
+	// 每日预算 $1.0：
+	// - Run1 含 2 项（每项预估 $0.3，总预估 $0.6），并发=1：
+	//   第 1 项快速完成，实际花费 $0.4；第 2 项卡在 barrier。
+	//   此时 DB 中 spent = $0.4，Run1 剩余预留 = max(0.6 - 0.4, 0) = $0.2（合计 $0.6，绝不重复算成 $1.0）。
+	// - Run2 预估 $0.3：0.4 + 0.2 + 0.3 = 0.9 <= 1.0 → 应通过！
+	// - Run3 预估 $0.3：0.4 + 0.2 + 0.3(Run2) + 0.3(Run3) = 1.2 > 1.0 → 应被拒绝！
+	env.runner.pricer = fakePricer{
+		"step-m": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.3},
+	}
+	must(t, env.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 1.0, MaxItemsPerRun: 50}))
+
+	item2Started := make(chan struct{})
+	releaseItem2 := make(chan struct{})
+	lookup := &stubUsageLookup{}
+	lookup.set(
+		storage.GatewayUsageLog{RequestID: "r1-1", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.40, ActualCost: 0.40},
+		storage.GatewayUsageLog{RequestID: "r1-2", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.10, ActualCost: 0.10},
+		storage.GatewayUsageLog{RequestID: "r2-1", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.10, ActualCost: 0.10},
+	)
+	var callNum int32
+	env.runner.invoker = &Invoker{
+		Usage:     lookup,
+		UsageWait: 20 * time.Millisecond,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := atomic.AddInt32(&callNum, 1)
+			w.Header().Set("Content-Type", "application/json")
+			switch n {
+			case 1:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "r1-1")
+			case 2:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "r1-2")
+				close(item2Started)
+				<-releaseItem2
+			default:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "r2-1")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"21"}}]}`)
+		}),
+	}
+
+	c := env.customCase(t, "no-double-count", 10, false)
+	run1, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"step-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 2, Concurrency: 1,
+	}})
+	must(t, err)
+	<-item2Started
+	// 等待第 1 项落库且 run1.actual_cost 更新到 $0.4
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := env.store.FindRun(run1.ID)
+		if cur != nil && closeTo(cur.ActualCost, 0.4) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Run2 预估 $0.3，应能通过（不会把 $0.4 既算 spent 又算进 $0.6 预留）
+	run2, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"step-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 1, Concurrency: 1,
+	}})
+	if err != nil {
+		t.Fatalf("run2 (est $0.3) should succeed when run1 spent $0.4/$0.6 under $1.0 daily budget: %v", err)
+	}
+
+	// Run3 预估 $0.5：0.4 + 0.2 + (run2 0.3/0.1) + 0.5 > 1.0 → 被每日预算拒绝
+	_, err = env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"step-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 2, Concurrency: 1,
+	}})
+	var berr *BudgetError
+	if !errors.As(err, &berr) || berr.Scope != "daily" {
+		t.Fatalf("run3 (est $0.6) should be rejected by daily budget, got err=%v", err)
+	}
+
+	close(releaseItem2)
+	env.runner.Wait()
+
+	// Run1($0.5 actual) 与 Run2($0.1 actual) 结束后合计 actual=$0.6、reserved=$0，
+	// 剩余 $0.4 → 新一轮 est=$0.3 可立即启动
+	run4, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"step-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 1, Concurrency: 1,
+	}})
+	if err != nil {
+		t.Fatalf("after run1/run2 finished (spent=$0.6), run4 (est=$0.3) should succeed: %v", err)
+	}
+	env.runner.Wait()
+	_ = run2
+	_ = run4
+}
+
+func TestRunner_DynamicDailyBudgetSkipsAndAllowsItems(t *testing.T) {
+	env := newTestEnv(t)
+	// 每日预算 $1.0：Run 含 3 项（每项预估 $0.20，总预估 $0.60，并发=1）。
+	// 第 1 项花费 $0.20 后，外部另一运行在 DB 产生 $0.55 消费（全局今日已用 $0.75，剩余 $0.25）：
+	// - 第 2 项预估 $0.20：0.75 + 0.20 = 0.95 <= 1.0 → 放行！执行实际花费 $0.20（全局今日已用 $0.95）；
+	// - 第 3 项预估 $0.20：0.95 + 0.20 = 1.15 > 1.0 → 按最新每日余量跳过！
+	env.runner.pricer = fakePricer{
+		"dyn-m": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.20},
+	}
+	must(t, env.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 1.0, MaxItemsPerRun: 50}))
+
+	c := env.customCase(t, "dyn-daily", 10, false)
+	otherRun := &storage.ModelEvalRun{Trigger: storage.ModelEvalTriggerManual, Status: storage.ModelEvalRunSucceeded, ActualCost: 0.55}
+	must(t, env.store.CreateRun(otherRun))
+
+	lookup := &stubUsageLookup{}
+	lookup.set(
+		storage.GatewayUsageLog{RequestID: "dyn-1", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.20, ActualCost: 0.20},
+		storage.GatewayUsageLog{RequestID: "dyn-2", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.20, ActualCost: 0.20},
+		storage.GatewayUsageLog{RequestID: "dyn-3", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0.20, ActualCost: 0.20},
+	)
+	var callNum int32
+	env.runner.invoker = &Invoker{
+		Usage:     lookup,
+		UsageWait: 20 * time.Millisecond,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := atomic.AddInt32(&callNum, 1)
+			w.Header().Set("Content-Type", "application/json")
+			switch n {
+			case 1:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "dyn-1")
+				// 在第 1 项执行期间写入外部消费 $0.55（模拟另一实例的消费增长）
+				_ = env.store.CreateResult(&storage.ModelEvalResult{
+					RunID: otherRun.ID, CaseID: c.ID, CaseKey: c.Key, Model: "dyn-m", Protocol: ProtocolChat,
+					Status: storage.ModelEvalResultPass, ActualCost: 0.55, CreatedAt: time.Now(),
+				})
+			case 2:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "dyn-2")
+			default:
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "dyn-3")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"21"}}]}`)
+		}),
+	}
+
+	run, err := env.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env.key.ID, Models: []string{"dyn-m"}, CaseIDs: []uint{c.ID}, Protocols: []string{ProtocolChat},
+		Repeat: 3, Concurrency: 1,
+	}})
+	must(t, err)
+	final := env.waitRun(t, run.ID)
+	if atomic.LoadInt32(&callNum) != 2 {
+		t.Fatalf("calls = %d, want 2 (item 2 allowed under 0.95, item 3 skipped at 1.15)", atomic.LoadInt32(&callNum))
+	}
+	if final.Status != storage.ModelEvalRunBudgetExceeded || final.Passed != 2 || final.Skipped != 1 {
+		t.Fatalf("final run = %+v", final)
+	}
+	results, err := env.store.ListResults(run.ID)
+	must(t, err)
+	if len(results) != 3 || results[2].Status != storage.ModelEvalResultSkipped || !strings.Contains(results[2].ErrorMessage, "每日预算") {
+		t.Fatalf("results[2] = %+v", results)
+	}
+
+	// est == 0（未定价模型）在每日预算已被其它消费打满后也应被跳过
+	env2 := newTestEnv(t)
+	env2.runner.pricer = fakePricer{
+		"priced-1": {BillingMode: pricing.BillingModePerRequest, PerRequestPrice: 0.40},
+	}
+	must(t, env2.store.SaveSettings(&storage.ModelEvalSettings{DailyBudgetUSD: 1.0, MaxItemsPerRun: 50}))
+	c2 := env2.customCase(t, "zero-est-daily", 10, false)
+	lookup2 := &stubUsageLookup{}
+	lookup2.set(
+		storage.GatewayUsageLog{RequestID: "zd-1", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 1.05, ActualCost: 1.05},
+		storage.GatewayUsageLog{RequestID: "zd-2", Attempt: 1, Success: true, StatusCode: 200, OutputTokens: 10, TotalCost: 0, ActualCost: 0},
+	)
+	var calls2 int32
+	env2.runner.invoker = &Invoker{
+		Usage:     lookup2,
+		UsageWait: 20 * time.Millisecond,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if atomic.AddInt32(&calls2, 1) == 1 {
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "zd-1")
+			} else {
+				w.Header().Set(gateway.HeaderUpstreamOpsRequestID, "zd-2")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"21"}}]}`)
+		}),
+	}
+	runZero, err := env2.runner.Start(StartOptions{Spec: RunSpec{
+		GatewayKeyID: env2.key.ID, Models: []string{"priced-1", "unpriced-2"}, CaseIDs: []uint{c2.ID}, Protocols: []string{ProtocolChat},
+		Concurrency: 1,
+	}})
+	must(t, err)
+	finalZero := env2.waitRun(t, runZero.ID)
+	if atomic.LoadInt32(&calls2) != 1 || finalZero.Status != storage.ModelEvalRunBudgetExceeded || finalZero.Passed != 1 || finalZero.Skipped != 1 {
+		t.Fatalf("zero-est over daily budget: calls=%d run=%+v", atomic.LoadInt32(&calls2), finalZero)
 	}
 }
 

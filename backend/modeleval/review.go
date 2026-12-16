@@ -171,8 +171,17 @@ func (r *Runner) afterReviewChange(resultID uint) (*storage.ModelEvalResult, err
 		if err == nil && pending == 0 {
 			next.ReviewNotified = false
 		}
-		if err := r.store.UpsertSeriesState(next); err != nil {
+		written, err := r.store.UpsertSeriesStateIfNewer(next)
+		if err != nil {
 			return res, err
+		}
+		if !written {
+			// 并发期间已有更新的运行写入序列状态：不发旧运行的 failed/recovered 通知，
+			// 但若序列已无待复核项，仍清理 review_notified。
+			if err := r.store.ClearReviewNotifiedIfNoPending(res.SeriesKey); err != nil {
+				return res, err
+			}
+			return res, nil
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -244,6 +253,9 @@ func (r *Runner) reviewAndFingerprintNotices(plan *storage.ModelEvalPlan, run *s
 		if err != nil {
 			continue
 		}
+		if prev != nil && prev.LastRunID > run.ID {
+			continue
+		}
 		next := prev
 		if next == nil {
 			next = &storage.ModelEvalSeriesState{
@@ -257,18 +269,20 @@ func (r *Runner) reviewAndFingerprintNotices(plan *storage.ModelEvalPlan, run *s
 			next.LastRunID = run.ID
 			changed = true
 		}
+		wantPending := false
 		if s.pending > 0 && !next.ReviewNotified && policy != NotifyNever {
 			next.ReviewNotified = true
-			pendingNew = append(pendingNew, s)
+			wantPending = true
 			changed = true
 		}
+		wantMismatch := false
 		if s.mismatch+s.match > 0 {
 			fp := "match"
 			if s.mismatch > 0 {
 				fp = "mismatch"
 			}
 			if fp == "mismatch" && policy != NotifyNever && (policy == NotifyOnFail || next.LastFingerprint != "mismatch") {
-				mismatchNew = append(mismatchNew, s)
+				wantMismatch = true
 				t := now
 				next.LastNotifiedAt = &t
 			}
@@ -281,9 +295,20 @@ func (r *Runner) reviewAndFingerprintNotices(plan *storage.ModelEvalPlan, run *s
 			}
 		}
 		if changed {
-			if err := r.store.UpsertSeriesState(next); err != nil {
+			written, err := r.store.UpsertSeriesStateIfNewer(next)
+			if err != nil {
 				r.log.Warn("model eval save series state failed", "err", err)
+				continue
 			}
+			if !written {
+				continue
+			}
+		}
+		if wantPending {
+			pendingNew = append(pendingNew, s)
+		}
+		if wantMismatch {
+			mismatchNew = append(mismatchNew, s)
 		}
 	}
 	var msgs []notify.Message

@@ -262,7 +262,7 @@ func TestEstimateItems_HistoryAndMaxTokens(t *testing.T) {
 	must(t, spec.Normalize())
 	items, err := Expand(spec, []storage.ModelEvalCase{*c}, 0)
 	must(t, err)
-	pricer := fakePricer{"priced": {InputPricePerToken: 1e-6, OutputPricePerToken: 1e-5}}
+	pricer := fakePricer{"priced": {InputPricePerToken: 1e-6, CacheReadPricePerToken: 2e-7, OutputPricePerToken: 1e-5}}
 	hist := fakeHistory{ComboKey("priced", "k", "chat", "high"): {InputTokens: 50, CacheReadTokens: 50, OutputTokens: 5000}}
 	est, per, err := EstimateItems(pricer, hist, items)
 	must(t, err)
@@ -271,8 +271,8 @@ func TestEstimateItems_HistoryAndMaxTokens(t *testing.T) {
 	}
 	// 无历史：输入 84+16=100 token，输出按 MaxOutputTokens=1000
 	noHist := 100*1e-6 + 1000*1e-5
-	// 有历史：输入 100、输出 5000
-	withHist := 100*1e-6 + 5000*1e-5
+	// 有历史：输入 50 按普通输入价、缓存读 50 按缓存读价、输出 5000
+	withHist := 50*1e-6 + 50*2e-7 + 5000*1e-5
 	if !closeTo(per[0], noHist) || !closeTo(per[2], withHist) || per[4] != 0 {
 		t.Fatalf("per = %v", per)
 	}
@@ -311,11 +311,12 @@ func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing
 	pricer := fakePricer{
 		"token-m": {
 			InputPricePerToken:         1e-6,
+			CacheReadPricePerToken:     2e-7,
 			OutputPricePerToken:        1e-5,
 			ReasoningPricePerToken:     2e-5,
 			ReasoningEffortMultipliers: map[string]float64{"high": 1.5},
 			ContextTiers: []pricing.ContextPriceTier{
-				{AboveInputTokens: 1000, InputPricePerToken: 2e-6, OutputPricePerToken: 2e-5, ReasoningPricePerToken: 4e-5},
+				{AboveInputTokens: 1000, InputPricePerToken: 2e-6, CacheReadPricePerToken: 4e-7, OutputPricePerToken: 2e-5, ReasoningPricePerToken: 4e-5},
 			},
 		},
 		"req-m": {
@@ -324,7 +325,8 @@ func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing
 		},
 	}
 
-	// 1) 有历史：指纹用例虽有 3 个挑战，但 LastComboUsage 仅查 1 次，且直接用历史整项 token（不 ×3）
+	// 1) 有历史：指纹用例有 3 个挑战，LastComboUsage 仅查 1 次，且聚合桶拆为 3 次请求分别计价：
+	//    输入 900 + 缓存读 300 = 3 × 400 <= 阈值 1000，不应触发长上下文档价！
 	tokenKey := ComboKey("token-m", fp.Key, ProtocolChat, "high")
 	reqKey := ComboKey("req-m", fp.Key, ProtocolChat, "high")
 	hist := &countingHistory{data: map[string]*storage.ModelEvalResult{
@@ -336,9 +338,9 @@ func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing
 	if hist.calls != 2 {
 		t.Fatalf("LastComboUsage calls = %d, want 2 (once per combo, not per prompt)", hist.calls)
 	}
-	// token-m: total input = 1200 > 1000 (命中 ContextTier: in=2e-6, out=2e-5, reasoning=4e-5),
-	// textOut = 600, reasoning = 400, high multiplier = 1.5
-	wantToken := (1200*2e-6 + 600*2e-5 + 400*4e-5) * 1.5
+	// token-m: 拆成 3 次，每次 input=300, cache_read=100 (context=400 <= 1000 走基础价),
+	// 总计 input=900*1e-6, cache_read=300*2e-7, textOut=600*1e-5, reasoning=400*2e-5, high multiplier=1.5
+	wantToken := (900*1e-6 + 300*2e-7 + 600*1e-5 + 400*2e-5) * 1.5
 	if !closeTo(per[0], wantToken) || !closeTo(per[1], wantToken) {
 		t.Fatalf("token-m per = %v, want %v", per[:2], wantToken)
 	}
@@ -355,6 +357,18 @@ func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing
 		t.Fatalf("group[0] tokens = in:%d out:%d, want 2400/2000", est.Groups[0].InputTokens, est.Groups[0].OutputTokens)
 	}
 
+	// 1b) 若每次请求均超过 1000（3 × 1200 = 3600），则命中长上下文档价
+	histLong := fakeHistory{
+		tokenKey: {InputTokens: 2700, CacheReadTokens: 900, OutputTokens: 1200, ReasoningTokens: 300},
+		reqKey:   {InputTokens: 300, OutputTokens: 600},
+	}
+	_, perLong, err := EstimateItems(pricer, histLong, items)
+	must(t, err)
+	wantLong := (2700*2e-6 + 900*4e-7 + 900*2e-5 + 300*4e-5) * 1.5
+	if !closeTo(perLong[0], wantLong) {
+		t.Fatalf("long-context per = %v, want %v", perLong[0], wantLong)
+	}
+
 	// 2) 无历史：遍历 3 个挑战逐个粗估并累加（per-request 同样 3 * 0.05 = 0.15）
 	estNoHist, perNoHist, err := EstimateItems(pricer, nil, items)
 	must(t, err)
@@ -364,9 +378,129 @@ func TestEstimateItems_MultiPromptHistoryNoDuplicationAndPricingRules(t *testing
 	if !closeTo(perNoHist[2], 0.15) {
 		t.Fatalf("no history req-m = %v, want 0.15", perNoHist[2])
 	}
-	// token-m 无历史：每个挑战输出按 fp.MaxOutputTokens(16384)，3 个挑战共 3 * 16384 = 49152
+	// token-m 无历史：每个挑战输出按 fp.MaxOutputTokens(16384)，3 个挑战共 3 * 16384 = 49152，
+	// 且因 ReasoningPricePerToken(2e-5) > OutputPricePerToken(1e-5) 且 effort=high，保守按推理单价估算
 	if estNoHist.Groups[0].OutputTokens != 2*3*fp.MaxOutputTokens {
 		t.Fatalf("no history token-m output = %d, want %d", estNoHist.Groups[0].OutputTokens, 2*3*fp.MaxOutputTokens)
+	}
+	minExpected := float64(3*fp.MaxOutputTokens) * 2e-5 * 1.5
+	if perNoHist[0] <= minExpected {
+		t.Fatalf("no history token-m cost = %v, expected > %v (reasoning price + high multiplier)", perNoHist[0], minExpected)
+	}
+}
+
+func TestEstimateItems_HistoryUsesEffortEchoAndUpstreamModel(t *testing.T) {
+	c := &storage.ModelEvalCase{ID: 1, Key: "k", Kind: "custom", Prompt: "hi", MaxOutputTokens: 100}
+	spec := RunSpec{
+		GatewayKeyID: 1, Models: []string{"alias-model"}, CaseIDs: []uint{1},
+		Protocols: []string{ProtocolChat}, Efforts: []string{"max"}, Repeat: 1,
+	}
+	must(t, spec.Normalize())
+	items, err := Expand(spec, []storage.ModelEvalCase{*c}, 0)
+	must(t, err)
+
+	pricer := fakePricer{
+		"alias-model": {
+			InputPricePerToken:         1e-6,
+			OutputPricePerToken:        1e-5,
+			ReasoningEffortMultipliers: map[string]float64{"max": 10.0},
+		},
+		"real-upstream": {
+			InputPricePerToken:         2e-6,
+			CacheReadPricePerToken:     5e-7,
+			OutputPricePerToken:        3e-5,
+			ReasoningPricePerToken:     6e-5,
+			ReasoningEffortMultipliers: map[string]float64{"xhigh": 1.25, "max": 9.0},
+		},
+	}
+	key := ComboKey("alias-model", "k", ProtocolChat, "max")
+	hist := fakeHistory{
+		key: {
+			InputTokens: 200, CacheReadTokens: 100, OutputTokens: 500, ReasoningTokens: 200,
+			UpstreamModel: "real-upstream", EffortEcho: "xhigh",
+		},
+	}
+	est, per, err := EstimateItems(pricer, hist, items)
+	must(t, err)
+	want := (200*2e-6 + 100*5e-7 + 300*3e-5 + 200*6e-5) * 1.25
+	if !closeTo(per[0], want) || !closeTo(est.TotalCost, want) {
+		t.Fatalf("cost = %v, want %v (must use UpstreamModel and EffortEcho)", per[0], want)
+	}
+	if len(est.Unpriced) != 0 {
+		t.Fatalf("unpriced = %v", est.Unpriced)
+	}
+}
+
+func TestEstimateItems_NoHistoryIndependentReasoningPriceAndPerRequest(t *testing.T) {
+	c := &storage.ModelEvalCase{ID: 1, Key: "r", Kind: "custom", Prompt: strings.Repeat("a", 84), MaxOutputTokens: 1000}
+	pricer := fakePricer{
+		// 仅配置独立推理价（OutputPricePerToken == 0）
+		"reason-only": {
+			ReasoningPricePerToken: 2e-5,
+		},
+		// 独立推理价高于输出价
+		"reason-higher": {
+			InputPricePerToken:     1e-6,
+			OutputPricePerToken:    1e-5,
+			ReasoningPricePerToken: 3e-5,
+		},
+		"per-req": {
+			BillingMode:     pricing.BillingModePerRequest,
+			PerRequestPrice: 0.07,
+		},
+	}
+
+	// 1) reason-only：effort=high 预估非 0；effort=none / "" 输出不按推理计
+	for _, tc := range []struct {
+		effort string
+		want   float64
+	}{
+		{"high", 1000 * 2e-5},
+		{"none", 0},
+		{"", 0},
+	} {
+		spec := RunSpec{GatewayKeyID: 1, Models: []string{"reason-only"}, CaseIDs: []uint{1}, Protocols: []string{ProtocolChat}, Efforts: []string{tc.effort}}
+		must(t, spec.Normalize())
+		items, err := Expand(spec, []storage.ModelEvalCase{*c}, 0)
+		must(t, err)
+		est, per, err := EstimateItems(pricer, nil, items)
+		must(t, err)
+		if !closeTo(per[0], tc.want) || len(est.Unpriced) != 0 {
+			t.Fatalf("reason-only effort=%q: per=%v want=%v unpriced=%v", tc.effort, per[0], tc.want, est.Unpriced)
+		}
+	}
+
+	// 2) reason-higher：effort=medium 保守按推理价；effort=none 按输出价
+	spec := RunSpec{GatewayKeyID: 1, Models: []string{"reason-higher"}, CaseIDs: []uint{1}, Protocols: []string{ProtocolChat}, Efforts: []string{"medium", "none"}}
+	must(t, spec.Normalize())
+	items, err := Expand(spec, []storage.ModelEvalCase{*c}, 0)
+	must(t, err)
+	_, per, err := EstimateItems(pricer, nil, items)
+	must(t, err)
+	if !closeTo(per[0], 100*1e-6+1000*3e-5) {
+		t.Fatalf("reason-higher medium = %v", per[0])
+	}
+	if !closeTo(per[1], 100*1e-6+1000*1e-5) {
+		t.Fatalf("reason-higher none = %v", per[1])
+	}
+
+	// 3) per_request 多 prompt（指纹 3 挑战）按 prompt 次数计费（无历史与有历史一致）
+	fp := builtinByKey(FingerprintCaseKey)
+	fp.ID = 10
+	reqSpec := RunSpec{GatewayKeyID: 1, Models: []string{"per-req"}, CaseIDs: []uint{fp.ID}, Protocols: []string{ProtocolChat}}
+	must(t, reqSpec.Normalize())
+	reqItems, err := Expand(reqSpec, []storage.ModelEvalCase{*fp}, 0)
+	must(t, err)
+	_, perNoHist, err := EstimateItems(pricer, nil, reqItems)
+	must(t, err)
+	if !closeTo(perNoHist[0], 0.21) {
+		t.Fatalf("per-req no history = %v, want 0.21", perNoHist[0])
+	}
+	reqHist := fakeHistory{ComboKey("per-req", fp.Key, ProtocolChat, ""): {InputTokens: 300, OutputTokens: 300}}
+	_, perHist, err := EstimateItems(pricer, reqHist, reqItems)
+	must(t, err)
+	if !closeTo(perHist[0], 0.21) {
+		t.Fatalf("per-req with history = %v, want 0.21", perHist[0])
 	}
 }
 
@@ -376,8 +510,17 @@ func closeTo(a, b float64) bool {
 }
 
 func TestBudgetHelpers(t *testing.T) {
-	if !budgetReached(1, 1, -1) || budgetReached(0.5, 1, -1) || budgetReached(100, 0, -1) || !budgetReached(0.3, 0, 0.3) {
-		t.Fatal("budgetReached")
+	if !runLimitReached(1, 1) || runLimitReached(0.5, 1) || runLimitReached(100, 0) {
+		t.Fatal("runLimitReached")
+	}
+	if !runLimitExceeded(1.1, 1) || runLimitExceeded(1.0, 1) || runLimitExceeded(100, 0) {
+		t.Fatal("runLimitExceeded")
+	}
+	if !dailyBudgetReached(0.3, 0.3) || dailyBudgetReached(0.2, 0.3) || dailyBudgetReached(100, 0) {
+		t.Fatal("dailyBudgetReached")
+	}
+	if !dailyBudgetExceeded(1.01, 1.0) || dailyBudgetExceeded(1.0, 1.0) || dailyBudgetExceeded(100, 0) {
+		t.Fatal("dailyBudgetExceeded")
 	}
 	ok := tally{passed: 1}
 	if finalRunStatus(false, false, &ok) != storage.ModelEvalRunSucceeded ||

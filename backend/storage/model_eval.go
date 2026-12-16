@@ -384,6 +384,112 @@ func (r *ModelEvals) UpdatePlanFields(id uint, fields map[string]any) error {
 // CreateRun 新建运行。
 func (r *ModelEvals) CreateRun(item *ModelEvalRun) error { return r.db.Create(item).Error }
 
+// ModelEvalBudgetStartResult 启动检查结果。
+type ModelEvalBudgetStartResult struct {
+	PlanBusy      bool
+	DailyExceeded bool
+	SpentUSD      float64 // 今日已实际消费（结果 actual_cost 汇总）
+	ReservedUSD   float64 // 其它未结束运行剩余预留（estimated_cost - actual_cost，>0 部分）
+}
+
+const modelEvalBudgetEpsilon = 1e-9
+
+// CreateRunWithBudget 在同一事务内：串行化每日预算检查、检查计划无活动运行、必要时校验每日预算，然后创建 run。
+func (r *ModelEvals) CreateRunWithBudget(run *ModelEvalRun, dailyBudget float64, dayStart, dayEnd time.Time) (ModelEvalBudgetStartResult, error) {
+	var res ModelEvalBudgetStartResult
+	defaultSettings := ModelEvalSettings{
+		ID:             1,
+		DailyBudgetUSD: DefaultModelEvalDailyBudgetUSD,
+		MaxItemsPerRun: DefaultModelEvalMaxItemsPerRun,
+	}
+	if r.db.Dialector.Name() != "sqlite" {
+		// 非 SQLite（MySQL）在事务外幂等确保锁锚点行存在，避免事务内先插后锁产生升级死锁。
+		if err := r.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultSettings).Error; err != nil {
+			return res, err
+		}
+	}
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "sqlite" {
+			// SQLite 事务内先执行写语句立即进入写锁，避免并发连接先读后写升级锁报 SQLITE_BUSY。
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultSettings).Error; err != nil {
+				return err
+			}
+		} else {
+			var st ModelEvalSettings
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&st, 1).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					if cerr := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultSettings).Error; cerr != nil {
+						return cerr
+					}
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&st, 1).Error; err != nil {
+						return err
+					}
+				} else {
+					return err
+				}
+			}
+		}
+		if run.PlanID != nil {
+			if tx.Dialector.Name() != "sqlite" {
+				var plan ModelEvalPlan
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&plan, *run.PlanID).Error; err != nil {
+					return err
+				}
+			}
+			var n int64
+			if err := tx.Model(&ModelEvalRun{}).Where("plan_id = ? AND status IN ?", *run.PlanID, ModelEvalRunActive).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				res.PlanBusy = true
+				return nil
+			}
+		}
+		if dailyBudget > 0 {
+			spent, reserved, err := dailyBudgetUsageTx(tx, dayStart, dayEnd, 0)
+			if err != nil {
+				return err
+			}
+			res.SpentUSD = spent
+			res.ReservedUSD = reserved
+			if spent+reserved+run.EstimatedCost > dailyBudget+modelEvalBudgetEpsilon {
+				res.DailyExceeded = true
+				return nil
+			}
+		}
+		return tx.Create(run).Error
+	})
+	return res, err
+}
+
+// DailyBudgetUsage 查询某个时间窗内实际消费与未结束运行剩余预留（excludeRunID 非 0 时排除该 run 自身）。
+func (r *ModelEvals) DailyBudgetUsage(dayStart, dayEnd time.Time, excludeRunID uint) (spent, reserved float64, err error) {
+	return dailyBudgetUsageTx(r.db, dayStart, dayEnd, excludeRunID)
+}
+
+func dailyBudgetUsageTx(tx *gorm.DB, dayStart, dayEnd time.Time, excludeRunID uint) (spent, reserved float64, err error) {
+	// 先查活跃运行剩余预留，再查结果表实际消费：写入顺序总是先落结果后更新 run.actual_cost/终态，
+	// 先读 reserved 再读 spent 在并发非事务读下最多短暂偏保守，不会漏算。
+	var reservedRow struct{ Total float64 }
+	q := tx.Model(&ModelEvalRun{}).
+		Select("COALESCE(SUM(CASE WHEN COALESCE(estimated_cost, 0) > COALESCE(actual_cost, 0) THEN COALESCE(estimated_cost, 0) - COALESCE(actual_cost, 0) ELSE 0 END), 0) AS total").
+		Where("status IN ?", ModelEvalRunActive)
+	if excludeRunID != 0 {
+		q = q.Where("id <> ?", excludeRunID)
+	}
+	if err = q.Scan(&reservedRow).Error; err != nil {
+		return 0, 0, err
+	}
+	var spentRow struct{ Total float64 }
+	if err = tx.Model(&ModelEvalResult{}).
+		Select("COALESCE(SUM(COALESCE(actual_cost, 0)), 0) AS total").
+		Where("created_at >= ? AND created_at < ?", dayStart, dayEnd).
+		Scan(&spentRow).Error; err != nil {
+		return 0, 0, err
+	}
+	return spentRow.Total, reservedRow.Total, nil
+}
+
 // CreateRunIfPlanIdle 事务内确保同一计划没有未结束运行后再创建 run；成功返回 true。
 func (r *ModelEvals) CreateRunIfPlanIdle(run *ModelEvalRun) (bool, error) {
 	if run.PlanID == nil {
@@ -392,28 +498,11 @@ func (r *ModelEvals) CreateRunIfPlanIdle(run *ModelEvalRun) (bool, error) {
 		}
 		return true, nil
 	}
-	var created bool
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		if tx.Dialector.Name() != "sqlite" {
-			var plan ModelEvalPlan
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&plan, *run.PlanID).Error; err != nil {
-				return err
-			}
-		}
-		var n int64
-		if err := tx.Model(&ModelEvalRun{}).Where("plan_id = ? AND status IN ?", *run.PlanID, ModelEvalRunActive).Count(&n).Error; err != nil {
-			return err
-		}
-		if n > 0 {
-			return nil
-		}
-		if err := tx.Create(run).Error; err != nil {
-			return err
-		}
-		created = true
-		return nil
-	})
-	return created, err
+	res, err := r.CreateRunWithBudget(run, 0, time.Time{}, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	return !res.PlanBusy, nil
 }
 
 // SaveRun 保存运行。
@@ -616,8 +705,8 @@ func (r *ModelEvals) ListResultsAfter(runID, afterID uint) ([]ModelEvalResult, e
 // LastComboUsage 同组合（模型 × 用例 × 协议 × 强度，不分计划）最近一次有 token 用量的结果。
 func (r *ModelEvals) LastComboUsage(comboKey string) (*ModelEvalResult, error) {
 	var item ModelEvalResult
-	err := r.db.Select("id", "input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "actual_cost").
-		Where("combo_key = ? AND (input_tokens > 0 OR output_tokens > 0)", comboKey).
+	err := r.db.Select("id", "input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "actual_cost", "effort_echo", "upstream_model").
+		Where("combo_key = ? AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0)", comboKey).
 		Order("id DESC").First(&item).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -791,43 +880,46 @@ func (r *ModelEvals) ClearReviewNotifiedIfNoPending(seriesKey string) error {
 	if seriesKey == "" {
 		return nil
 	}
-	return r.db.Transaction(func(tx *gorm.DB) error {
-		var n int64
-		if err := tx.Model(&ModelEvalResult{}).
-			Where("series_key = ? AND status = ?", seriesKey, ModelEvalResultPendingReview).
-			Count(&n).Error; err != nil {
-			return err
-		}
-		if n > 0 {
-			return nil
-		}
-		return tx.Model(&ModelEvalSeriesState{}).
-			Where("series_key = ? AND review_notified = ?", seriesKey, true).
-			Updates(map[string]any{"review_notified": false, "updated_at": time.Now()}).Error
-	})
+	return r.db.Exec(
+		`UPDATE model_eval_series_states
+		SET review_notified = ?, updated_at = ?
+		WHERE series_key = ? AND review_notified = ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM model_eval_results WHERE series_key = ? AND status = ?
+		  )`,
+		false, time.Now(), seriesKey, true, seriesKey, ModelEvalResultPendingReview,
+	).Error
 }
 
-// RecountRun 按结果重算运行计数（复核改变状态后）。
+// RecountRun 以单条原子 UPDATE 按结果重算运行计数与统计（避免并发复核读旧写回）。
 func (r *ModelEvals) RecountRun(runID uint) error {
-	type row struct {
-		Status string
-		N      int
-	}
-	var rows []row
-	if err := r.db.Model(&ModelEvalResult{}).Select("status, COUNT(*) AS n").Where("run_id = ?", runID).Group("status").Scan(&rows).Error; err != nil {
-		return err
-	}
-	fields := map[string]any{"passed": 0, "failed": 0, "errored": 0, "pending_review": 0, "skipped": 0, "info": 0}
-	col := map[string]string{
-		ModelEvalResultPass: "passed", ModelEvalResultFail: "failed", ModelEvalResultError: "errored",
-		ModelEvalResultPendingReview: "pending_review", ModelEvalResultSkipped: "skipped", ModelEvalResultInfo: "info",
-	}
-	for _, it := range rows {
-		if c, ok := col[it.Status]; ok {
-			fields[c] = it.N
-		}
-	}
-	return r.UpdateRunFields(runID, fields)
+	return r.db.Exec(
+		`UPDATE model_eval_runs
+		SET
+			done = (SELECT COUNT(*) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			passed = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			failed = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			errored = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			pending_review = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			skipped = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			info = (SELECT COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			warnings = (SELECT COALESCE(SUM(CASE WHEN warning IS NOT NULL AND warning <> '' THEN 1 ELSE 0 END), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			input_tokens = (SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0)), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			output_tokens = (SELECT COALESCE(SUM(COALESCE(output_tokens, 0)), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			reasoning_tokens = (SELECT COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			total_cost = (SELECT COALESCE(SUM(COALESCE(total_cost, 0)), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			actual_cost = (SELECT COALESCE(SUM(COALESCE(actual_cost, 0)), 0) FROM model_eval_results WHERE run_id = model_eval_runs.id),
+			updated_at = ?
+		WHERE id = ?`,
+		ModelEvalResultPass,
+		ModelEvalResultFail,
+		ModelEvalResultError,
+		ModelEvalResultPendingReview,
+		ModelEvalResultSkipped,
+		ModelEvalResultInfo,
+		time.Now(),
+		runID,
+	).Error
 }
 
 // ---------- 序列状态 ----------
@@ -856,6 +948,81 @@ func (r *ModelEvals) UpsertSeriesState(item *ModelEvalSeriesState) error {
 			"last_fingerprint", "updated_at",
 		}),
 	}).Create(item).Error
+}
+
+// UpsertSeriesStateIfNewer 仅当新 state 的 LastRunID >= 现有 LastRunID（或不存在）时写入；返回是否写入。
+func (r *ModelEvals) UpsertSeriesStateIfNewer(state *ModelEvalSeriesState) (bool, error) {
+	if state == nil || state.SeriesKey == "" {
+		return false, nil
+	}
+	var written bool
+	now := time.Now()
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "sqlite" {
+			// 先以写语句进入 SQLite 写锁，避免并发连接先读后写升级锁报 SQLITE_BUSY。
+			if err := tx.Exec("UPDATE model_eval_series_states SET updated_at = updated_at WHERE series_key = ?", state.SeriesKey).Error; err != nil {
+				return err
+			}
+		}
+		var existing ModelEvalSeriesState
+		q := tx.Where("series_key = ?", state.SeriesKey)
+		if tx.Dialector.Name() != "sqlite" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		err := q.First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			state.ID = 0
+			state.UpdatedAt = now
+			res := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "series_key"}},
+				DoNothing: true,
+			}).Create(state)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected > 0 {
+				written = true
+				return nil
+			}
+			// 并发插入冲突：重新加锁读取后按 LastRunID 比较。
+			q2 := tx.Where("series_key = ?", state.SeriesKey)
+			if tx.Dialector.Name() != "sqlite" {
+				q2 = q2.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := q2.First(&existing).Error; err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if existing.LastRunID > state.LastRunID {
+			return nil
+		}
+		state.ID = existing.ID
+		state.SeriesKey = existing.SeriesKey
+		state.UpdatedAt = now
+		fields := map[string]any{
+			"plan_id":              state.PlanID,
+			"model":                state.Model,
+			"case_key":             state.CaseKey,
+			"protocol":             state.Protocol,
+			"effort":               state.Effort,
+			"last_status":          state.LastStatus,
+			"last_run_id":          state.LastRunID,
+			"consecutive_fails":    state.ConsecutiveFails,
+			"last_notified_status": state.LastNotifiedStatus,
+			"last_notified_at":     state.LastNotifiedAt,
+			"review_notified":      state.ReviewNotified,
+			"last_fingerprint":     state.LastFingerprint,
+			"updated_at":           now,
+		}
+		if err := tx.Model(&ModelEvalSeriesState{}).Where("id = ?", existing.ID).Updates(fields).Error; err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	return written, err
 }
 
 // ---------- 全局设置 ----------
