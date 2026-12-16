@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -284,5 +285,92 @@ func TestResponsesToOpenAIStream_ToolNoDuplicateArgs(t *testing.T) {
 	}
 	if !strings.Contains(s, "tool_calls") || !strings.Contains(s, "data: [DONE]") {
 		t.Fatalf("incomplete: %s", s)
+	}
+}
+
+func TestResponsesToOpenAIStream_CompletedOutputNotDuplicated(t *testing.T) {
+	// 真实上游的 response.completed 带完整 output：增量已推过文本时不得再补发一遍
+	conv := NewResponsesToOpenAIStream("m")
+	var out strings.Builder
+	for _, ev := range [][2]string{
+		{"response.created", `{"type":"response.created","response":{"id":"r1","model":"m"}}`},
+		{"response.output_text.delta", `{"type":"response.output_text.delta","delta":"你好"}`},
+		{"response.output_text.done", `{"type":"response.output_text.done","text":"你好"}`},
+		{"response.completed", `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}]}}`},
+	} {
+		for _, f := range conv.Feed(ev[0], ev[1]) {
+			out.Write(f)
+		}
+	}
+	s := out.String()
+	if n := strings.Count(s, `"content":"你好"`); n != 1 {
+		t.Fatalf("content emitted %d times, want 1: %s", n, s)
+	}
+	if !strings.Contains(s, `"finish_reason":"stop"`) || !strings.Contains(s, "data: [DONE]") {
+		t.Fatalf("missing finish/DONE: %s", s)
+	}
+}
+
+func TestResponsesToOpenAIStream_CompletedOnlyFallback(t *testing.T) {
+	// 非增量上游：只有 completed 带 output 时仍要兜底输出内容
+	conv := NewResponsesToOpenAIStream("m")
+	var out strings.Builder
+	for _, f := range conv.Feed("response.created", `{"type":"response.created","response":{"id":"r1","model":"m"}}`) {
+		out.Write(f)
+	}
+	for _, f := range conv.Feed("response.completed", `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}]}}`) {
+		out.Write(f)
+	}
+	if s := out.String(); strings.Count(s, `"content":"你好"`) != 1 {
+		t.Fatalf("fallback content missing or duplicated: %s", s)
+	}
+}
+
+func TestRelayKit_ResponsesStreamCompletedOutputNotDuplicated(t *testing.T) {
+	streamWithOutput := "" +
+		"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"m\"}}\n\n" +
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m1\",\"delta\":\"你好\"}\n\n" +
+		"event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"m1\",\"text\":\"你好\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"你好\"}]}]}}\n\n"
+
+	for _, tc := range []struct {
+		name     string
+		inbound  Kind
+		reqBody  string
+		needle   string
+		terminal string
+	}{
+		{
+			name:     "chat<-responses",
+			inbound:  KindOpenAIChat,
+			reqBody:  `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			needle:   `"content":"你好"`,
+			terminal: "data: [DONE]",
+		},
+		{
+			name:     "gemini<-responses",
+			inbound:  KindGemini,
+			reqBody:  `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			needle:   `"text":"你好"`,
+			terminal: `"finishReason"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cv := NewConversion(tc.inbound, KindOpenAIResponses, "m", "m", true)
+			if _, err := cv.Request(context.Background(), []byte(tc.reqBody)); err != nil {
+				t.Fatal(err)
+			}
+			conv, err := cv.NewStream(context.Background(), "id-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := joinFrames(feedSSE(conv, streamWithOutput))
+			if n := strings.Count(got, tc.needle); n != 1 {
+				t.Fatalf("%s emitted %d times, want 1:\n%s", tc.needle, n, got)
+			}
+			if !strings.Contains(got, tc.terminal) {
+				t.Fatalf("missing terminal %s:\n%s", tc.terminal, got)
+			}
+		})
 	}
 }

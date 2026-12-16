@@ -150,7 +150,31 @@ func parseUsageMapSub2API(u map[string]any) pricing.UsageTokens {
 	if out.CacheCreationTokens == 0 && (c5 > 0 || c1h > 0) {
 		out.CacheCreationTokens = c5 + c1h
 	}
+	out.CacheCreation30mTokens, out.CacheCreation12hTokens = openAICacheCreationTTLTokensFromUsage(u, out.CacheCreationTokens)
 	return out
+}
+
+// openAICacheCreationTTLTokensFromUsage 读取 {input,prompt}_tokens_details.cache_write_tokens_details
+// 的 ttl_30m_tokens / ttl_12h_tokens。两桶必须都是非负整数且合计等于总写入，否则视为无拆分。
+func openAICacheCreationTTLTokensFromUsage(u map[string]any, aggregate int) (int, int) {
+	for _, key := range []string{"input_tokens_details", "prompt_tokens_details"} {
+		d, ok := u[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		details, ok := d["cache_write_tokens_details"].(map[string]any)
+		if !ok {
+			continue
+		}
+		short, okShort := details["ttl_30m_tokens"].(float64)
+		long, okLong := details["ttl_12h_tokens"].(float64)
+		if !okShort || !okLong || short < 0 || long < 0 || short != float64(int(short)) || long != float64(int(long)) ||
+			int(short)+int(long) != aggregate {
+			return 0, 0
+		}
+		return int(short), int(long)
+	}
+	return 0, 0
 }
 
 // openAICacheReadTokensFromUsage 对齐 sub2api：
@@ -451,6 +475,12 @@ func mergeUsagePreferNewer(prev, next pricing.UsageTokens) pricing.UsageTokens {
 	if next.CacheCreation1hTokens > 0 {
 		out.CacheCreation1hTokens = next.CacheCreation1hTokens
 	}
+	if next.CacheCreation30mTokens > 0 {
+		out.CacheCreation30mTokens = next.CacheCreation30mTokens
+	}
+	if next.CacheCreation12hTokens > 0 {
+		out.CacheCreation12hTokens = next.CacheCreation12hTokens
+	}
 	if next.ImageOutputTokens > 0 {
 		out.ImageOutputTokens = next.ImageOutputTokens
 	}
@@ -503,6 +533,9 @@ func ParseAnthropicSSEUsage(stream []byte) pricing.UsageTokens {
 func ParseUsage(body []byte, stream bool, kind protocol.Kind) pricing.UsageTokens {
 	k := protocol.NormalizeKind(kind)
 	if k == protocol.KindGemini {
+		if stream {
+			return ParseGeminiStreamUsage(body)
+		}
 		return ParseGeminiUsage(body)
 	}
 	if stream {
@@ -551,53 +584,150 @@ func EnsureStreamUsageOption(body []byte, stream bool) []byte {
 	return out
 }
 
-// ParseGeminiUsage 解析 Gemini usageMetadata（JSON、JSON 数组或 SSE 缓冲，取最后一份）。
-//
-//	input  = promptTokenCount + toolUsePromptTokenCount - cachedContentTokenCount
-//	output = candidatesTokenCount + thoughtsTokenCount（思考按输出计费）
-//	cache_read = cachedContentTokenCount
-func ParseGeminiUsage(body []byte) pricing.UsageTokens {
-	var last map[string]any
-	consider := func(raw []byte) {
-		var m map[string]any
-		if json.Unmarshal(raw, &m) != nil {
-			return
-		}
-		if um, ok := m["usageMetadata"].(map[string]any); ok && len(um) > 0 {
-			last = um
-		} else if um, ok := m["usage_metadata"].(map[string]any); ok && len(um) > 0 {
-			last = um
-		}
-	}
-	trim := bytes.TrimSpace(body)
-	switch {
-	case len(trim) == 0:
-		return pricing.UsageTokens{}
-	case trim[0] == '{':
-		consider(trim)
-	case trim[0] == '[':
-		var arr []json.RawMessage
-		if json.Unmarshal(trim, &arr) == nil {
-			for _, item := range arr {
-				consider(item)
-			}
-		}
-	default:
-		for _, payload := range splitSSEDataPayloads(body) {
-			consider([]byte(payload))
-		}
-	}
-	if last == nil {
+type geminiRawUsage struct {
+	prompt            int
+	toolUsePrompt     int
+	cached            int
+	candidates        int
+	thoughts          int
+	imageOutputTokens int
+}
+
+func (g geminiRawUsage) nonEmpty() bool {
+	return g.prompt > 0 || g.toolUsePrompt > 0 || g.cached > 0 ||
+		g.candidates > 0 || g.thoughts > 0 || g.imageOutputTokens > 0
+}
+
+func (g geminiRawUsage) toUsageTokens() pricing.UsageTokens {
+	if !g.nonEmpty() {
 		return pricing.UsageTokens{}
 	}
-	prompt := firstPositiveInt(last, "promptTokenCount", "prompt_token_count") +
-		firstPositiveInt(last, "toolUsePromptTokenCount", "tool_use_prompt_token_count")
-	cached := firstPositiveInt(last, "cachedContentTokenCount", "cached_content_token_count")
-	out := pricing.UsageTokens{
-		InputTokens:     max0(prompt - cached),
-		OutputTokens:    firstPositiveInt(last, "candidatesTokenCount", "candidates_token_count") + firstPositiveInt(last, "thoughtsTokenCount", "thoughts_token_count"),
-		CacheReadTokens: cached,
-		ReasoningTokens: firstPositiveInt(last, "thoughtsTokenCount", "thoughts_token_count"),
+	return pricing.UsageTokens{
+		InputTokens:       max0(g.prompt + g.toolUsePrompt - g.cached),
+		OutputTokens:      g.candidates + g.thoughts,
+		CacheReadTokens:   g.cached,
+		ReasoningTokens:   g.thoughts,
+		ImageOutputTokens: g.imageOutputTokens,
+	}
+}
+
+func mergeGeminiRawUsage(prev, next geminiRawUsage) geminiRawUsage {
+	if !next.nonEmpty() {
+		return prev
+	}
+	out := prev
+	if next.prompt > 0 {
+		out.prompt = next.prompt
+	}
+	if next.toolUsePrompt > 0 {
+		out.toolUsePrompt = next.toolUsePrompt
+	}
+	if next.cached > 0 {
+		out.cached = next.cached
+	}
+	if next.candidates > 0 {
+		out.candidates = next.candidates
+	}
+	if next.thoughts > 0 {
+		out.thoughts = next.thoughts
+	}
+	if next.imageOutputTokens > 0 {
+		out.imageOutputTokens = next.imageOutputTokens
 	}
 	return out
+}
+
+// geminiRawUsageFromMap 从单条 Gemini 响应 map 解析 usageMetadata 原始计数。
+func geminiRawUsageFromMap(raw map[string]any) geminiRawUsage {
+	um, _ := raw["usageMetadata"].(map[string]any)
+	if um == nil {
+		um, _ = raw["usage_metadata"].(map[string]any)
+	}
+	if um == nil {
+		return geminiRawUsage{}
+	}
+	out := geminiRawUsage{
+		prompt:        max0(mapInt(um, "promptTokenCount", "prompt_token_count")),
+		toolUsePrompt: max0(mapInt(um, "toolUsePromptTokenCount", "tool_use_prompt_token_count")),
+		cached:        max0(mapInt(um, "cachedContentTokenCount", "cached_content_token_count")),
+		candidates:    max0(mapInt(um, "candidatesTokenCount", "candidates_token_count")),
+		thoughts:      max0(mapInt(um, "thoughtsTokenCount", "thoughts_token_count")),
+	}
+	details, _ := um["candidatesTokensDetails"].([]any)
+	if details == nil {
+		details, _ = um["candidates_tokens_details"].([]any)
+	}
+	for _, item := range details {
+		d, _ := item.(map[string]any)
+		if modality, _ := d["modality"].(string); strings.EqualFold(modality, "IMAGE") {
+			out.imageOutputTokens += max0(mapInt(d, "tokenCount", "token_count"))
+		}
+	}
+	return out
+}
+
+func parseGeminiRawUsageJSON(body []byte) (geminiRawUsage, bool) {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return geminiRawUsage{}, false
+	}
+	if body[0] == '[' {
+		var items []map[string]any
+		if json.Unmarshal(body, &items) != nil {
+			return geminiRawUsage{}, false
+		}
+		var out geminiRawUsage
+		for _, item := range items {
+			out = mergeGeminiRawUsage(out, geminiRawUsageFromMap(item))
+		}
+		return out, true
+	}
+	if body[0] != '{' {
+		return geminiRawUsage{}, false
+	}
+	var raw map[string]any
+	if json.Unmarshal(body, &raw) != nil {
+		return geminiRawUsage{}, false
+	}
+	return geminiRawUsageFromMap(raw), true
+}
+
+// ParseGeminiUsage 解析 Gemini usageMetadata（JSON、JSON 数组或 SSE 缓冲），输出已扣减 cached 的互斥桶：
+//
+//	input  = max(0, promptTokenCount + toolUsePromptTokenCount - cachedContentTokenCount)
+//	output = candidatesTokenCount + thoughtsTokenCount（思考按输出计费）
+//	cache_read = cachedContentTokenCount；image_output = candidatesTokensDetails[modality=IMAGE].tokenCount
+func ParseGeminiUsage(body []byte) pricing.UsageTokens {
+	trim := bytes.TrimSpace(body)
+	if len(trim) == 0 {
+		return pricing.UsageTokens{}
+	}
+	if raw, ok := parseGeminiRawUsageJSON(trim); ok {
+		return raw.toUsageTokens()
+	}
+	return ParseGeminiStreamUsage(trim)
+}
+
+// ParseGeminiStreamUsage 从 Gemini 流解析 usage：SSE（alt=sse）、JSON 数组，或旁路收集的逐行 data。
+// usageMetadata 在流中是累计值，合并最新非零字段后一次性计算互斥桶（不重复扣 cached）。
+func ParseGeminiStreamUsage(stream []byte) pricing.UsageTokens {
+	var out geminiRawUsage
+	payloads := splitSSEDataPayloads(stream)
+	if len(payloads) == 0 {
+		if raw, ok := parseGeminiRawUsageJSON(stream); ok && raw.nonEmpty() {
+			return raw.toUsageTokens()
+		}
+		for _, line := range bytes.Split(stream, []byte("\n")) {
+			if raw, ok := parseGeminiRawUsageJSON(line); ok {
+				out = mergeGeminiRawUsage(out, raw)
+			}
+		}
+		return out.toUsageTokens()
+	}
+	for _, payload := range payloads {
+		if raw, ok := parseGeminiRawUsageJSON([]byte(payload)); ok {
+			out = mergeGeminiRawUsage(out, raw)
+		}
+	}
+	return out.toUsageTokens()
 }

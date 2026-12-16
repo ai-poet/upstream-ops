@@ -113,11 +113,13 @@ func ExtractStreamFlag(body []byte) bool {
 
 // ExtractMetaFromBody 提取 service_tier / reasoning_effort（尽力而为）。
 // reasoning_effort 提取优先级对齐 sub2api：
+//  0. 模型名括号后缀（如 gpt-5(high)、claude-sonnet-4-6(16384)）优先于 body 参数
 //  1. reasoning.effort（Responses / Codex 嵌套）
 //  2. reasoning_effort（Chat Completions 扁平）
 //  3. output_config.effort（Claude / Claude Code）
-//  4. 模型名后缀推导（如 gpt-5-high / o3-xhigh）
-//  5. 国产 thinking 开启但无档位时默认 "high"（见 ApplyThinkingEnabledEffortFallback；
+//  4. Gemini generationConfig.thinkingConfig
+//  5. 模型名末段推导（如 gpt-5-high / o3-xhigh）
+//  6. 国产 thinking 开启但无档位时默认 "high"（见 ApplyThinkingEnabledEffortFallback；
 //     此处仅用 body.model 做初判，路由映射后的上游模型在转发路径再补一次）
 func ExtractMetaFromBody(body []byte) (serviceTier, reasoningEffort string) {
 	f := scanRequestFacts("", body)

@@ -2,9 +2,29 @@
 // 以及按 token / 按次 / 图片 / 视频计算单次请求费用。网关在记用量时调用。
 package pricing
 
+// 价格来源标签（写入 ModelPricing.Source 与使用记录）。
+const (
+	PriceSourceOverride  = "override"
+	PriceSourceModelsDev = "models.dev"
+	PriceSourceLiteLLM   = "litellm"
+	PriceSourceFallback  = "fallback"
+)
+
+// ContextPriceTier 上下文长度分档的绝对单价：输入上下文（输入 + 缓存读写）超过 AboveInputTokens 时，
+// 整次请求按本档计价；某项为 0 表示按输入单价的同比例放大。
+type ContextPriceTier struct {
+	AboveInputTokens           int
+	InputPricePerToken         float64
+	OutputPricePerToken        float64
+	CacheReadPricePerToken     float64
+	CacheCreationPricePerToken float64
+}
+
 // ModelPricing per-token USD 单价。
 type ModelPricing struct {
-	ModelName                          string
+	ModelName string
+	// Source 价格来源：override / models.dev:<平台>/<模型>[+litellm] / litellm / fallback
+	Source                             string
 	BillingMode                        BillingMode
 	InputPricePerToken                 float64
 	InputPricePerTokenPriority         float64
@@ -13,24 +33,32 @@ type ModelPricing struct {
 	CacheCreationPricePerToken         float64
 	CacheCreationPricePerTokenPriority float64
 	CacheCreation1hPricePerToken       float64
-	CacheReadPricePerToken             float64
-	CacheReadPricePerTokenPriority     float64
-	ImageInputPricePerToken            float64
-	ImageOutputPricePerToken           float64
-	LongContextInputThreshold          int
-	LongContextInputMultiplier         float64
-	LongContextOutputMultiplier        float64
+	// CacheCreation12hPricePerToken OpenAI 12h 缓存写入；0 表示按普通缓存写入价。
+	CacheCreation12hPricePerToken  float64
+	CacheReadPricePerToken         float64
+	CacheReadPricePerTokenPriority float64
+	ImageInputPricePerToken        float64
+	ImageOutputPricePerToken       float64
+	LongContextInputThreshold      int
+	LongContextInputMultiplier     float64
+	LongContextOutputMultiplier    float64
 	// LongContextThresholdInclusive 输入 token 达到阈值就进长上下文档（xAI 的口径）；其余厂商是严格大于
 	LongContextThresholdInclusive bool
-	PerRequestPrice               float64
-	RequestTiers                  []Tier
-	ImagePrice1K                  float64
-	ImagePrice2K                  float64
-	ImagePrice4K                  float64
-	VideoPrice480P                float64
-	VideoPrice720P                float64
-	VideoPrice1080P               float64
-	OutputPricePerImage           float64
+	// ContextTiers 绝对价分档（models.dev tiers），有值时优先于 LongContext* 倍数。
+	ContextTiers []ContextPriceTier
+	// ReasoningPricePerToken 推理 token 单价；0 或等于输出价时推理 token 按输出价计。
+	ReasoningPricePerToken float64
+	// ReasoningEffortMultipliers 按推理等级（小写）的整单倍率；未配置的等级按 1 倍。
+	ReasoningEffortMultipliers map[string]float64
+	PerRequestPrice            float64
+	RequestTiers               []Tier
+	ImagePrice1K               float64
+	ImagePrice2K               float64
+	ImagePrice4K               float64
+	VideoPrice480P             float64
+	VideoPrice720P             float64
+	VideoPrice1080P            float64
+	OutputPricePerImage        float64
 	// FirstTierUpTo 只用于参考价目表：条目只有分档定价，这里的单价取的是最低一档，档位上限（输入 token 数）
 	FirstTierUpTo int
 }

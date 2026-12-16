@@ -61,6 +61,19 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 	// 转发：组+路由 UA 三选一（透传 / 组 / 自定义）
 	applyRouteUserAgent(target, req.group, &at.route)
 
+	// 映射目标也可以带推理后缀（如 claude-opus-4-6(high)），优先于客户端后缀；
+	// 兜底确保直接调用 prepareAttempt 时同样剥离并同步用量展示档位。
+	if !at.reasoningIntent.IsSet() && req.reasoningIntent.IsSet() {
+		at.reasoningIntent = req.reasoningIntent
+	}
+	if base, intent := protocol.ParseReasoningSuffix(at.upstreamModel); intent.IsSet() {
+		at.upstreamModel, at.reasoningIntent = base, intent
+	}
+	if at.reasoningIntent.IsSet() {
+		at.reasoningEffort = at.reasoningIntent.Label()
+		at.meta.ReasoningEffort = at.reasoningEffort
+	}
+
 	// 协议：路由显式优先；route=auto 且为 provider 时用 provider 默认
 	at.upstreamKind = routeUpstreamKind(&at.route, target, kind, at.upstreamModel)
 	// 透传端点不跨协议：上游协议跟随入站（Gemini 透传的路由已在选路时过滤）
@@ -81,6 +94,13 @@ func (rt *Runtime) prepareAttempt(req *relayRequest, at *relayAttempt, st *failo
 		body = rewriteMultipartModel(req.contentType, req.body, at.upstreamModel)
 	}
 	fwdBody, upstreamPath, plan, convErr := planUpstreamRequest(req.convCtx, body, kind, at.upstreamKind, req.model, at.upstreamModel, req.stream, path)
+	if convErr == nil && at.reasoningIntent.IsSet() && !protocol.IsPassthroughEndpoint(path) {
+		var applyErr error
+		fwdBody, applyErr = protocol.ApplyReasoningIntentForModel(at.upstreamKind, fwdBody, at.reasoningIntent, at.upstreamModel)
+		if applyErr != nil {
+			convErr = &errProtocolConvert{err: applyErr}
+		}
+	}
 	if convErr != nil {
 		// 这条路由的上游协议接不住该请求：记一条配置错误，换下一条路由
 		st.lastErr = convErr

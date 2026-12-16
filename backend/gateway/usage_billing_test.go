@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/gateway/pricing"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -255,5 +256,106 @@ func TestE2E_ResponsesImageToolBilledByTokensUnlessImageProduced(t *testing.T) {
 	u = latestUsage(t, h)
 	if u.BillingMode != "image" || u.TotalCost <= 0 {
 		t.Fatalf("出了图应按图片计费：mode=%s total=%v", u.BillingMode, u.TotalCost)
+	}
+}
+
+func TestParseUsage_OpenAICacheCreationTTLAndGeminiImageStream(t *testing.T) {
+	// OpenAI 30m / 12h TTL 拆分
+	body := []byte(`{"usage":{"input_tokens":1000,"output_tokens":50,"input_tokens_details":{"cached_tokens":100,"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":100,"ttl_12h_tokens":200}}}}`)
+	u := ParseOpenAIUsage(body)
+	if u.CacheCreationTokens != 300 || u.CacheCreation30mTokens != 100 || u.CacheCreation12hTokens != 200 {
+		t.Fatalf("openai TTL split = %+v", u)
+	}
+	// 合计不等于总写入时不拆分
+	badSum := []byte(`{"usage":{"input_tokens":1000,"output_tokens":50,"input_tokens_details":{"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":100,"ttl_12h_tokens":100}}}}`)
+	uBad := ParseOpenAIUsage(badSum)
+	if uBad.CacheCreation30mTokens != 0 || uBad.CacheCreation12hTokens != 0 {
+		t.Fatalf("mismatched sum must not split: %+v", uBad)
+	}
+
+	// Gemini 非流式：candidatesTokensDetails 中 modality=IMAGE 累加进 ImageOutputTokens，InputTokens 已扣 cached
+	gemBody := []byte(`{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":1300,"thoughtsTokenCount":20,"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":10},{"modality":"IMAGE","tokenCount":1290}]}}`)
+	gu := ParseGeminiUsage(gemBody)
+	if gu.InputTokens != 600 || gu.CacheReadTokens != 400 || gu.OutputTokens != 1320 || gu.ReasoningTokens != 20 || gu.ImageOutputTokens != 1290 {
+		t.Fatalf("gemini image usage = %+v", gu)
+	}
+
+	// Gemini 流式（SSE）：累计值取最新，100% 命中缓存时 InputTokens 为 0 且不重复扣减
+	gemSSE := []byte("" +
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"candidatesTokenCount\":5}}\n\n" +
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":1000,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":10,\"candidatesTokensDetails\":[{\"modality\":\"IMAGE\",\"tokenCount\":20}]}}\n\n")
+	gsu := ParseUsage(gemSSE, true, "gemini")
+	if gsu.InputTokens != 0 || gsu.CacheReadTokens != 1000 || gsu.OutputTokens != 60 || gsu.ReasoningTokens != 10 || gsu.ImageOutputTokens != 20 {
+		t.Fatalf("gemini stream SSE usage = %+v", gsu)
+	}
+
+	// Gemini 逐行 data（usageBuf 形态，无 data: 前缀）
+	gemLines := []byte("{\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":10}}\n{\"usageMetadata\":{\"promptTokenCount\":500,\"cachedContentTokenCount\":200,\"candidatesTokenCount\":30}}\n")
+	glu := ParseUsage(gemLines, true, "gemini")
+	if glu.InputTokens != 300 || glu.CacheReadTokens != 200 || glu.OutputTokens != 30 {
+		t.Fatalf("gemini stream lines usage = %+v", glu)
+	}
+}
+
+func TestE2E_ExtendedUsageLogSnapshotsAndEndpointTruncation(t *testing.T) {
+	up := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1000,"output_tokens":500,"input_tokens_details":{"cached_tokens":200,"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":100,"ttl_12h_tokens":200}},"output_tokens_details":{"reasoning_tokens":300}}}`)
+	})
+	h := newE2E(t, nil, e2eRouteSpec{Upstream: up, Protocol: "openai_responses"})
+	prices := storage.NewModelPriceOverrides(openGatewayTestDB(t))
+	if err := prices.Upsert(&storage.ModelPriceOverride{
+		ModelName:                      "priced-ext",
+		BillingMode:                    "token",
+		InputPricePerToken:             1e-6,
+		OutputPricePerToken:            2e-6,
+		CacheReadPricePerToken:         0.2e-6,
+		CacheCreationPricePerToken:     1.5e-6,
+		CacheCreation12hPricePerToken:  3e-6,
+		ReasoningPricePerToken:         4e-6,
+		ReasoningEffortMultipliersJSON: `{"high":1.5}`,
+		Enabled:                        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.Pricing = pricing.NewCatalog(prices)
+
+	w := h.do(http.MethodPost, "/v1/responses", `{"model":"priced-ext","reasoning":{"effort":"high"},"input":"hi"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	u := latestUsage(t, h)
+	if u.PriceSource != "override" || u.ReasoningEffort != "high" || u.ReasoningEffortMultiplier != 1.5 {
+		t.Fatalf("price source / effort = %+v", u)
+	}
+	if u.CacheCreation30mTokens != 100 || u.CacheCreation12hTokens != 200 || u.InputTokens != 500 {
+		t.Fatalf("buckets = in:%d 30m:%d 12h:%d", u.InputTokens, u.CacheCreation30mTokens, u.CacheCreation12hTokens)
+	}
+	if math.Abs(u.InputPricePerToken-1e-6) > 1e-12 || math.Abs(u.OutputPricePerToken-2e-6) > 1e-12 ||
+		math.Abs(u.CacheReadPricePerToken-0.2e-6) > 1e-12 || math.Abs(u.CacheCreationPricePerToken-1.5e-6) > 1e-12 {
+		t.Fatalf("unit prices = in:%v out:%v cr:%v cc:%v", u.InputPricePerToken, u.OutputPricePerToken, u.CacheReadPricePerToken, u.CacheCreationPricePerToken)
+	}
+	// total = (500*1e-6 + (200*2e-6 + 300*4e-6) + 200*0.2e-6 + (100*1.5e-6 + 200*3e-6)) * 1.5
+	wantTotal := (500*1e-6 + 200*2e-6 + 300*4e-6 + 200*0.2e-6 + 100*1.5e-6 + 200*3e-6) * 1.5
+	if math.Abs(u.TotalCost-wantTotal) > 1e-12 {
+		t.Fatalf("total = %v, want %v", u.TotalCost, wantTotal)
+	}
+
+	// 长 Gemini 端点截断至 <= 128 字符（usageEndpointMaxRunes=127 + 省略号）
+	longModel := "gemini-2.5-flash-" + strings.Repeat("x", 130)
+	upGem := newMockUpstream(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`)
+	})
+	hGem := newE2E(t, nil, e2eRouteSpec{Upstream: upGem, Protocol: "gemini"})
+	wGem := hGem.do(http.MethodPost, "/v1beta/models/"+longModel+":generateContent",
+		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+		map[string]string{"x-goog-api-key": hGem.key})
+	if wGem.Code != http.StatusOK {
+		t.Fatalf("gemini status=%d body=%s", wGem.Code, wGem.Body.String())
+	}
+	ug := latestUsage(t, hGem)
+	if len([]rune(ug.InboundEndpoint)) > 128 || len([]rune(ug.UpstreamEndpoint)) > 128 {
+		t.Fatalf("endpoint not truncated: in=%d up=%d", len([]rune(ug.InboundEndpoint)), len([]rune(ug.UpstreamEndpoint)))
 	}
 }

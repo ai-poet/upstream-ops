@@ -91,13 +91,18 @@ func PathFor(kind Kind, inboundPath string) string {
 // /v1beta/models/{model}:generateContent 或 :streamGenerateContent?alt=sse。
 func UpstreamPath(kind Kind, inboundPath, model string, stream bool) string {
 	if NormalizeKind(kind) == KindGemini && !isPassthroughPath(inboundPath) {
-		m := strings.TrimPrefix(strings.TrimSpace(model), "models/")
+		m := GeminiModelID(model)
 		if stream {
 			return "/v1beta/models/" + m + ":streamGenerateContent?alt=sse"
 		}
 		return "/v1beta/models/" + m + ":generateContent"
 	}
 	return PathFor(kind, inboundPath)
+}
+
+// GeminiModelID 去掉 Gemini 资源名前缀 models/。
+func GeminiModelID(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
 }
 
 func isPassthroughPath(p string) bool {

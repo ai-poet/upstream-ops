@@ -50,6 +50,7 @@ type defaultPriceEntry struct {
 	LongContextInputTokenThreshold      *int     `json:"long_context_input_token_threshold"`
 	LongContextInputCostMultiplier      *float64 `json:"long_context_input_cost_multiplier"`
 	LongContextOutputCostMultiplier     *float64 `json:"long_context_output_cost_multiplier"`
+	ReasoningPricePerToken              *float64 `json:"reasoning_price_per_token"`
 	// TieredPricing 按输入长度分档的价格（LiteLLM 里部分国产模型只有这个，没有顶层单价）
 	TieredPricing []tieredPriceEntry `json:"tiered_pricing"`
 }
@@ -199,6 +200,9 @@ func (c *Catalog) loadDefaults(body []byte) error {
 		if e.LongContextOutputCostMultiplier != nil {
 			p.LongContextOutputMultiplier = *e.LongContextOutputCostMultiplier
 		}
+		if e.ReasoningPricePerToken != nil {
+			p.ReasoningPricePerToken = *e.ReasoningPricePerToken
+		}
 		// 价目表多用 *_above_XXXk_tokens 写长上下文价；条目里写了任一 long_context_* 字段（含显式 0）时以它为准
 		if e.LongContextInputTokenThreshold == nil && e.LongContextInputCostMultiplier == nil && e.LongContextOutputCostMultiplier == nil {
 			deriveLongContextFromAboveTierFields(rawEntry, &p)
@@ -209,6 +213,7 @@ func (c *Catalog) loadDefaults(body []byte) error {
 			continue
 		}
 		p.ModelName = key
+		p.Source = PriceSourceLiteLLM
 		defaults[key] = p
 	}
 	prefixed := prefixedKeys(defaults)
@@ -594,6 +599,11 @@ func (c *Catalog) seedFallbackPrices() {
 		OutputPricePerToken:    8.7e-7,
 		CacheReadPricePerToken: 3.625e-9,
 	}
+	for name, p := range c.fallbacks {
+		p.ModelName = name
+		p.Source = PriceSourceFallback
+		c.fallbacks[name] = p
+	}
 }
 
 // DefaultPriceItem 内置默认价（管理端只读展示）。
@@ -612,6 +622,11 @@ type DefaultPriceItem struct {
 	LongContextInputThreshold          int     `json:"long_context_input_threshold"`
 	LongContextInputMultiplier         float64 `json:"long_context_input_multiplier"`
 	LongContextOutputMultiplier        float64 `json:"long_context_output_multiplier"`
+	ReasoningPricePerToken             float64 `json:"reasoning_price_per_token"`
+	// ContextTierCount 上下文分档数量（>0 表示超过阈值后整单按档价计）。
+	ContextTierCount int `json:"context_tier_count"`
+	// Source 价格来源：models.dev:<平台>/<模型>[+litellm] / litellm / fallback
+	Source string `json:"source"`
 }
 
 // ListDefaults 返回内置价目表（含硬编码 fallback），可选子串过滤。
@@ -649,6 +664,9 @@ func (c *Catalog) ListDefaults(query string) []DefaultPriceItem {
 			LongContextInputThreshold:          p.LongContextInputThreshold,
 			LongContextInputMultiplier:         p.LongContextInputMultiplier,
 			LongContextOutputMultiplier:        p.LongContextOutputMultiplier,
+			ReasoningPricePerToken:             p.ReasoningPricePerToken,
+			ContextTierCount:                   len(p.ContextTiers),
+			Source:                             p.Source,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ModelName < out[j].ModelName })
@@ -719,23 +737,28 @@ func (c *Catalog) Lookup(model string) (ModelPricing, bool) {
 
 func pricingFromOverride(item *storage.ModelPriceOverride) ModelPricing {
 	p := ModelPricing{
-		ModelName:                  item.ModelName,
-		BillingMode:                normalizeBillingMode(item.BillingMode),
-		InputPricePerToken:         item.InputPricePerToken,
-		OutputPricePerToken:        item.OutputPricePerToken,
-		CacheCreationPricePerToken: item.CacheCreationPricePerToken,
-		CacheReadPricePerToken:     item.CacheReadPricePerToken,
-		PerRequestPrice:            item.PerRequestPrice,
-		ImagePrice1K:               item.ImagePrice1K,
-		ImagePrice2K:               item.ImagePrice2K,
-		ImagePrice4K:               item.ImagePrice4K,
-		VideoPrice480P:             item.VideoPrice480P,
-		VideoPrice720P:             item.VideoPrice720P,
-		VideoPrice1080P:            item.VideoPrice1080P,
+		ModelName:                     item.ModelName,
+		Source:                        PriceSourceOverride,
+		BillingMode:                   normalizeBillingMode(item.BillingMode),
+		InputPricePerToken:            item.InputPricePerToken,
+		OutputPricePerToken:           item.OutputPricePerToken,
+		CacheCreationPricePerToken:    item.CacheCreationPricePerToken,
+		CacheReadPricePerToken:        item.CacheReadPricePerToken,
+		CacheCreation1hPricePerToken:  item.CacheCreation1hPricePerToken,
+		CacheCreation12hPricePerToken: item.CacheCreation12hPricePerToken,
+		ReasoningPricePerToken:        item.ReasoningPricePerToken,
+		PerRequestPrice:               item.PerRequestPrice,
+		ImagePrice1K:                  item.ImagePrice1K,
+		ImagePrice2K:                  item.ImagePrice2K,
+		ImagePrice4K:                  item.ImagePrice4K,
+		VideoPrice480P:                item.VideoPrice480P,
+		VideoPrice720P:                item.VideoPrice720P,
+		VideoPrice1080P:               item.VideoPrice1080P,
 	}
 	if strings.TrimSpace(item.PricingTiersJSON) != "" {
 		_ = json.Unmarshal([]byte(item.PricingTiersJSON), &p.RequestTiers)
 	}
+	p.ReasoningEffortMultipliers, _ = ParseReasoningEffortMultipliers(item.ReasoningEffortMultipliersJSON)
 	return p
 }
 

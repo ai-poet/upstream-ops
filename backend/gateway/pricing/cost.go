@@ -1,6 +1,8 @@
 package pricing
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -17,8 +19,12 @@ type UsageTokens struct {
 	CacheReadTokens       int
 	CacheCreation5mTokens int
 	CacheCreation1hTokens int
-	ImageOutputTokens     int
-	// ReasoningTokens 来自 completion_tokens_details.reasoning_tokens（展示用，不单独计费）
+	// OpenAI 缓存写入 TTL 拆分：30m 与 12h 互斥，合计等于 CacheCreationTokens 时才按 TTL 计价
+	CacheCreation30mTokens int
+	CacheCreation12hTokens int
+	ImageOutputTokens      int
+	// ReasoningTokens 来自 completion_tokens_details.reasoning_tokens，包含在 OutputTokens 内；
+	// 只有价目带有不同于输出价的推理单价时才单独计费。
 	ReasoningTokens int
 }
 
@@ -49,6 +55,13 @@ type CostBreakdown struct {
 	TotalCost         float64
 	ActualCost        float64
 	BillingMode       string
+	// 实际生效的 token 单价（已含长上下文分档与 service tier；不含账号计费倍率）
+	InputPrice         float64
+	OutputPrice        float64
+	CacheReadPrice     float64
+	CacheCreationPrice float64
+	// ReasoningEffortMultiplier 按推理等级应用的整单倍率（未配置为 1）
+	ReasoningEffortMultiplier float64
 }
 
 // Cost 按本价目与 token 桶计算费用；见 CalculateCost。
@@ -83,6 +96,8 @@ type BillingInput struct {
 	// ImageModel Responses 请求带了生图工具时，出图按哪个模型计价（工具里的 model，没写默认 gpt-image-2）。
 	// 只有响应里真的出了图才按图片计费（见 WithResponse），对齐 sub2api。
 	ImageModel string
+	// ReasoningEffort 本次请求生效的推理等级，用于 ReasoningEffortMultipliers。
+	ReasoningEffort string
 }
 
 // CalculateCostWithBillingInput 统一覆盖 token / per_request / image / video 四种计费模式。
@@ -108,6 +123,7 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 		duration := normalizeVideoDuration(input.VideoDurationSeconds)
 		return fixedCost(videoUnitPrice(p, input.SizeTier)*float64(duration)*float64(count), accountRate, BillingModeVideo)
 	}
+	effortMultiplier := p.reasoningEffortMultiplier(input.ReasoningEffort)
 
 	inPrice, outPrice := p.InputPricePerToken, p.OutputPricePerToken
 	cacheCreatePrice, cacheReadPrice := p.CacheCreationPricePerToken, p.CacheReadPricePerToken
@@ -136,15 +152,22 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 		}
 	}
 
-	totalInput := tokens.InputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
-	overThreshold := totalInput > p.LongContextInputThreshold
+	contextTokens := tokens.InputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
+	overThreshold := contextTokens > p.LongContextInputThreshold
 	if p.LongContextThresholdInclusive {
-		overThreshold = totalInput >= p.LongContextInputThreshold
+		overThreshold = contextTokens >= p.LongContextInputThreshold
 	}
 	longContext := p.LongContextInputThreshold > 0 && overThreshold &&
 		(p.LongContextInputMultiplier > 1 || p.LongContextOutputMultiplier > 1)
 	cacheMultiplier := 1.0
-	if longContext {
+	if tier, ok := p.contextTierFor(contextTokens); ok {
+		// 绝对价分档按「档价 / 基础价」的比例作用到当前单价上，priority 专属价同样适用。
+		inRatio := priceRatio(tier.InputPricePerToken, p.InputPricePerToken, 1)
+		inPrice *= inRatio
+		outPrice *= priceRatio(tier.OutputPricePerToken, p.OutputPricePerToken, inRatio)
+		cacheReadPrice *= priceRatio(tier.CacheReadPricePerToken, p.CacheReadPricePerToken, inRatio)
+		cacheMultiplier = priceRatio(tier.CacheCreationPricePerToken, p.CacheCreationPricePerToken, inRatio)
+	} else if longContext {
 		if p.LongContextInputMultiplier > 0 {
 			inPrice *= p.LongContextInputMultiplier
 			cacheReadPrice *= p.LongContextInputMultiplier
@@ -162,33 +185,102 @@ func CalculateCostWithBillingInput(p ModelPricing, tokens UsageTokens, rateMulti
 	}
 	in := float64(tokens.InputTokens) * inPrice
 	out := float64(textOutputTokens) * outPrice
+	// 推理单价与输出价不同（如 sonar-deep-research）时，推理 token 从文本输出中拆出单独计价。
+	if p.ReasoningPricePerToken > 0 && p.OutputPricePerToken > 0 && tokens.ReasoningTokens > 0 {
+		reasoningPrice := p.ReasoningPricePerToken * outPrice / p.OutputPricePerToken
+		if reasoningPrice != outPrice {
+			reasoning := min(tokens.ReasoningTokens, textOutputTokens)
+			out = float64(textOutputTokens-reasoning)*outPrice + float64(reasoning)*reasoningPrice
+		}
+	}
 	imgPrice := p.ImageOutputPricePerToken
 	if imgPrice <= 0 {
 		imgPrice = outPrice
 	}
 	img := float64(imageOutputTokens) * imgPrice
-	cc := cacheCreationCost(tokens, cacheCreatePrice, p.CacheCreation1hPricePerToken, cacheMultiplier)
+	cc := cacheCreationCost(tokens, cacheCreatePrice, p.CacheCreation1hPricePerToken, p.CacheCreation12hPricePerToken, cacheMultiplier)
 	cr := float64(tokens.CacheReadTokens) * cacheReadPrice
-	in *= tierMultiplier
-	out *= tierMultiplier
-	img *= tierMultiplier
-	cc *= tierMultiplier
-	cr *= tierMultiplier
+	scale := tierMultiplier * effortMultiplier
+	in *= scale
+	out *= scale
+	img *= scale
+	cc *= scale
+	cr *= scale
 	total := in + out + cc + cr + img
 	return CostBreakdown{
-		InputCost:         in,
-		OutputCost:        out,
-		CacheCreationCost: cc,
-		CacheReadCost:     cr,
-		ImageOutputCost:   img,
-		TotalCost:         total,
-		ActualCost:        total * accountRate,
-		BillingMode:       string(BillingModeToken),
+		InputCost:                 in,
+		OutputCost:                out,
+		CacheCreationCost:         cc,
+		CacheReadCost:             cr,
+		ImageOutputCost:           img,
+		TotalCost:                 total,
+		ActualCost:                total * accountRate,
+		BillingMode:               string(BillingModeToken),
+		InputPrice:                inPrice * tierMultiplier,
+		OutputPrice:               outPrice * tierMultiplier,
+		CacheReadPrice:            cacheReadPrice * tierMultiplier,
+		CacheCreationPrice:        cacheCreatePrice * cacheMultiplier * tierMultiplier,
+		ReasoningEffortMultiplier: effortMultiplier,
 	}
 }
 
+// reasoningEffortMultiplier 按推理等级取整单倍率；未配置或非正数时为 1。
+func (p ModelPricing) reasoningEffortMultiplier(effort string) float64 {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return 1
+	}
+	if m, ok := p.ReasoningEffortMultipliers[effort]; ok && m > 0 {
+		return m
+	}
+	return 1
+}
+
+// ParseReasoningEffortMultipliers 解析 {"high":1.2} 形式的推理等级倍率；空串返回 nil。
+func ParseReasoningEffortMultipliers(raw string) (map[string]float64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var m map[string]float64
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(m))
+	for k, v := range m {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" || v <= 0 {
+			return nil, fmt.Errorf("invalid multiplier for %q", k)
+		}
+		out[key] = v
+	}
+	return out, nil
+}
+
+// contextTierFor 返回输入上下文超过阈值的最高一档。
+func (p ModelPricing) contextTierFor(contextTokens int) (ContextPriceTier, bool) {
+	for i := len(p.ContextTiers) - 1; i >= 0; i-- {
+		if contextTokens > p.ContextTiers[i].AboveInputTokens {
+			return p.ContextTiers[i], true
+		}
+	}
+	return ContextPriceTier{}, false
+}
+
+// priceRatio 档价相对基础价的倍数；任一侧缺失时用 fallback。
+func priceRatio(tierPrice, basePrice, fallback float64) float64 {
+	if tierPrice > 0 && basePrice > 0 {
+		return tierPrice / basePrice
+	}
+	return fallback
+}
+
 func fixedCost(total, rate float64, mode BillingMode) CostBreakdown {
-	return CostBreakdown{TotalCost: total, ActualCost: total * rate, BillingMode: string(mode)}
+	return CostBreakdown{
+		TotalCost:                 total,
+		ActualCost:                total * rate,
+		BillingMode:               string(mode),
+		ReasoningEffortMultiplier: 1,
+	}
 }
 
 func requestUnitPrice(p ModelPricing, tier string, contextTokens int) float64 {
@@ -328,7 +420,17 @@ func normalizeVideoDuration(seconds int) int {
 	return seconds
 }
 
-func cacheCreationCost(tokens UsageTokens, price5m, price1h, multiplier float64) float64 {
+// cacheCreationCost 缓存写入费用：OpenAI 30m/12h 拆分（两桶互斥且合计等于总写入）优先，
+// 其次 Anthropic 5m/1h，最后按总写入 × 普通写入价。
+func cacheCreationCost(tokens UsageTokens, price5m, price1h, price12h, multiplier float64) float64 {
+	if a, b := tokens.CacheCreation30mTokens, tokens.CacheCreation12hTokens; tokens.CacheCreationTokens > 0 &&
+		a >= 0 && b >= 0 && a+b == tokens.CacheCreationTokens && b > 0 {
+		long := price5m
+		if price12h > 0 {
+			long = price12h
+		}
+		return (float64(a)*price5m + float64(b)*long) * multiplier
+	}
 	if price1h <= price5m || price1h <= 0 {
 		return float64(tokens.CacheCreationTokens) * price5m * multiplier
 	}

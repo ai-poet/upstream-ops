@@ -22,6 +22,8 @@ type forwardRequest struct {
 	Kind protocolKind
 	// Model 非空时覆盖 body 里的 model（Gemini 原生：模型在 URL 上）
 	Model string
+	// ReasoningIntent 从 URL 模型后缀解析出的推理意图（如 Gemini /v1beta/models/m(high):generateContent）
+	ReasoningIntent protocol.ReasoningIntent
 	// Stream 非空时覆盖 body 里的 stream（Gemini 原生：由 action 决定）
 	Stream *bool
 	// GeminiArray Gemini 流式且客户端未带 alt=sse：按 JSON 数组写出
@@ -95,6 +97,11 @@ func (rt *Runtime) readRelayBody(req *relayRequest) *gatewayError {
 		// multipart（音频、图片编辑）的 model 在表单里
 		req.model = requestModel(req.contentType, body)
 	}
+	// 模型名后缀 model(high) / model(16384)：剥掉后再做路由匹配、映射与计价，后缀作为最高优先级的推理意图
+	req.reasoningIntent = req.in.ReasoningIntent
+	if base, intent := protocol.ParseReasoningSuffix(req.model); intent.IsSet() {
+		req.model, req.reasoningIntent = base, intent
+	}
 	beforeTier := body
 	body, err = rt.applyServiceTierRules(req.group, req.key, kind, req.model, body)
 	if err != nil {
@@ -126,6 +133,7 @@ func (rt *Runtime) prepareRelayRoutes(req *relayRequest) *gatewayError {
 	}
 	req.groupMapping = cachedModelMapping(req.group.ModelMappingJSON)
 	groupMappedModel, _ := ResolveModel(req.model, req.groupMapping)
+	groupMappedModel, _ = protocol.ParseReasoningSuffix(groupMappedModel)
 	// 转发模型：只留下接这个模型的路由（同 new-api 渠道的模型列表）
 	if routes = filterRoutesForModel(routes, req.model, groupMappedModel); len(routes) == 0 {
 		return newGatewayError(http.StatusNotFound, "invalid_request_error", fmt.Sprintf("model %q is not available: no route in this group forwards it", req.model))
@@ -194,6 +202,9 @@ func (rt *Runtime) relayWithFailover(req *relayRequest) *gatewayError {
 		choice.reasoningEffort = ApplyThinkingEnabledEffortFallback(
 			req.reasoningEffort, req.thinkingEnabled, choice.upstreamModel, req.model,
 		)
+		if choice.reasoningIntent.IsSet() {
+			choice.reasoningEffort = choice.reasoningIntent.Label()
+		}
 		choice.firstTokenTimeout = rt.routeFirstTokenTimeout(req, st)
 
 		switch rt.tryRoute(req, choice, st) {

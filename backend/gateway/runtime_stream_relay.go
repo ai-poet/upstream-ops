@@ -6,6 +6,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -50,6 +51,7 @@ type streamRelay struct {
 	// （sub2api openai_raw_stream_truncation.go：只认 [DONE] 会误伤跑完最后一帧就关连接的兼容上游）
 	chatUpstreamFinished bool
 	usageBuf             boundedLineBuffer // 旁路保留上游原始 data 的头尾，结束时补算用量（见 stream_usage_buffer.go）
+	nonSSEText           bytes.Buffer      // commit 前收到的非 SSE 文本（如 200 + JSON 错误体）
 	tokens               pricing.UsageTokens
 
 	// 客户端侧
@@ -110,6 +112,13 @@ func (s *streamRelay) relayBuffered(body io.Reader) streamAttemptResult {
 		return *r
 	}
 	data = append(data, rest...)
+	if !sseBodyHasData(data) {
+		var nonSSE bytes.Buffer
+		appendNonSSEText(&nonSSE, strings.Split(string(data), "\n"))
+		r.Body = nonSSE.Bytes()
+		r.Err = emptyUpstreamStreamError(nonSSE.Bytes())
+		return *r
+	}
 
 	r.Tokens = parseUsageByKind(data, true, plan.Upstream)
 	clientBody := convertUpstreamResponseWithToolBridge(data, plan.Inbound, plan.Upstream, plan.Model, true, plan.Converted, plan.Bridge)
@@ -264,9 +273,10 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 		s.pendingLines = append(s.pendingLines, line)
 		return false
 	}
-	// 完整 SSE event 结束。commit 前的纯注释/ping 不计入首字、不停首字计时器，
-	// 否则上游 :PING 会误取消 2s 首字超时，真实内容 7s 才到却无法顺延。
-	if !s.result.Committed && s.conv == nil && !sseEventHasPayload(s.pendingLines) {
+	// 完整 SSE event 结束。commit 前的纯注释/ping 或非 SSE 文本（如 200 JSON 错误体）
+	// 不计入首字、不停首字计时器，否则上游 :PING 会误取消首字超时、或把错误体直接提交给客户端。
+	if !s.result.Committed && !sseEventHasPayload(s.pendingLines) {
+		appendNonSSEText(&s.nonSSEText, s.pendingLines)
 		s.pendingLines = s.pendingLines[:0]
 		return false
 	}
@@ -327,9 +337,13 @@ func (s *streamRelay) onLine(line string) (finished bool) {
 func (s *streamRelay) onUpstreamEOF() streamAttemptResult {
 	r := &s.result
 	if len(s.pendingLines) > 0 {
-		eventName, eventData := parseSSEEventLines(s.pendingLines)
-		if err := s.processEvent(s.pendingLines, eventName, eventData); err != nil && !r.ClientDisconnected {
-			r.StreamErr = err
+		if !r.Committed && !sseEventHasPayload(s.pendingLines) {
+			appendNonSSEText(&s.nonSSEText, s.pendingLines)
+		} else {
+			eventName, eventData := parseSSEEventLines(s.pendingLines)
+			if err := s.processEvent(s.pendingLines, eventName, eventData); err != nil && !r.ClientDisconnected {
+				r.StreamErr = err
+			}
 		}
 		s.pendingLines = s.pendingLines[:0]
 	}
@@ -348,7 +362,12 @@ func (s *streamRelay) onUpstreamEOF() streamAttemptResult {
 	if !r.DownstreamComplete {
 		msg := "upstream stream closed before terminal event"
 		if !r.Committed {
-			r.Err = errors.New(msg)
+			if s.sawUpstreamData {
+				r.Err = errors.New(msg)
+			} else {
+				r.Body = append([]byte(nil), s.nonSSEText.Bytes()...)
+				r.Err = emptyUpstreamStreamError(s.nonSSEText.Bytes())
+			}
 			return *r
 		}
 		if !r.ClientDisconnected {
@@ -484,6 +503,9 @@ func (s *streamRelay) sendKeepalive() {
 func (s *streamRelay) processEvent(lines []string, eventName, data string) error {
 	if len(lines) == 0 {
 		return nil
+	}
+	if !s.result.Committed {
+		appendNonSSEText(&s.nonSSEText, lines)
 	}
 	// 旁路 usage：累积原始 data
 	if data != "" && data != "[DONE]" {

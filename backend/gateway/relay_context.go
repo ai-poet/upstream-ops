@@ -16,6 +16,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/gateway/pricing"
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
@@ -31,7 +32,8 @@ type relayRequest struct {
 
 	body            []byte // 已注入系统提示词、应用服务等级规则
 	contentType     string
-	model           string // 客户端请求的模型
+	model           string                   // 客户端请求的模型（已剥离推理后缀）
+	reasoningIntent protocol.ReasoningIntent // 模型名后缀带来的高优先级推理意图
 	stream          bool
 	serviceTier     string
 	reasoningEffort string
@@ -86,11 +88,12 @@ func (rt *Runtime) retryPolicyFor(group *storage.GatewayGroup) retryPolicy {
 
 // routeChoice 选中的一条路由（同路由重试共用）。
 type routeChoice struct {
-	route         storage.GatewayRoute
-	rate          float64 // 有效倍率（排序 / 计费）
-	billingRate   float64 // 账号计费倍率
-	upstreamModel string
-	chain         string // 模型映射链（写用量）
+	route           storage.GatewayRoute
+	rate            float64 // 有效倍率（排序 / 计费）
+	billingRate     float64 // 账号计费倍率
+	upstreamModel   string
+	chain           string                   // 模型映射链（写用量）
+	reasoningIntent protocol.ReasoningIntent // 生效的后缀推理意图（映射目标后缀优先于客户端后缀）
 	// reasoningEffort 映射后的上游模型可能是 kimi/glm 等：thinking 开了但无档位时补 high
 	reasoningEffort string
 	// firstTokenTimeout 本路由实际用的首字超时：没有可顺延的下家时关闭（0）
@@ -101,10 +104,19 @@ type routeChoice struct {
 
 // newRouteChoice 按组与路由的模型映射算出上游模型。
 func newRouteChoice(req *relayRequest, cand ScoredRoute) *routeChoice {
-	choice := &routeChoice{route: cand.Route, rate: cand.EffectiveRate, billingRate: cand.BillingRate}
+	choice := &routeChoice{
+		route:           cand.Route,
+		rate:            cand.EffectiveRate,
+		billingRate:     cand.BillingRate,
+		reasoningIntent: req.reasoningIntent,
+	}
 	choice.upstreamModel, choice.chain = ResolveModel(req.model, cachedModelMapping(cand.Route.ModelMappingJSON), req.groupMapping)
 	if choice.upstreamModel == "" {
 		choice.upstreamModel = req.model
+	}
+	// 映射目标也可以带后缀（如 claude-opus-4-6(high)），优先于客户端后缀
+	if base, intent := protocol.ParseReasoningSuffix(choice.upstreamModel); intent.IsSet() {
+		choice.upstreamModel, choice.reasoningIntent = base, intent
 	}
 	return choice
 }

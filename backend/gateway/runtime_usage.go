@@ -14,6 +14,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// usageEndpointMaxRunes 端点字段列宽 128，截断时还要留出省略号的位置。
+// Gemini 端点带模型名，可能超过列宽（MySQL 严格模式会拒绝写入）。
+const usageEndpointMaxRunes = 127
+
 // recordUsage 计费并写一条用量日志；成功时累加密钥已用额度。
 func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	priceModel := u.upstreamModel
@@ -24,12 +28,11 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	if u.meta.BillingInput.EndpointMode == pricing.BillingModeImage && u.meta.BillingInput.ImageModel != "" {
 		priceModel = u.meta.BillingInput.ImageModel
 	}
-	// 拆成互斥桶再计费 / 落库：OpenAI（Chat / Responses）的输入 token 含缓存读写，要扣掉（对齐 sub2api）；
-	// Anthropic 的 input_tokens 本来就不含缓存，Gemini 解析时已扣过，再扣一次输入就少算了
-	tokens := u.tokens
-	if protocol.IsOpenAIFamily(u.upstreamKind) {
-		tokens = pricing.SplitOpenAIUsageBuckets(tokens)
+	upKind := u.upstreamKind
+	if upKind == "" {
+		upKind = protocol.Kind(u.meta.UpstreamProtocol)
 	}
+	tokens := usageBucketsForUpstream(u.tokens, upKind)
 	price, priced := rt.Pricing.Lookup(priceModel)
 	unpriced := !priced && priceModel != ""
 	if unpriced && u.success {
@@ -38,7 +41,13 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	if price.BillingMode == pricing.BillingModeToken && u.meta.BillingInput.EndpointMode != "" {
 		price.BillingMode = u.meta.BillingInput.EndpointMode
 	}
-	cost := pricing.CalculateCostWithBillingInput(price, tokens, u.rate, u.billingRate, u.meta.ServiceTier, u.meta.BillingInput)
+	billingInput := u.meta.BillingInput
+	billingInput.ReasoningEffort = u.meta.ReasoningEffort
+	cost := pricing.CalculateCostWithBillingInput(price, tokens, u.rate, u.billingRate, u.meta.ServiceTier, billingInput)
+	effortMultiplier := cost.ReasoningEffortMultiplier
+	if effortMultiplier <= 0 {
+		effortMultiplier = 1
+	}
 	if !u.success {
 		// 没成功不向密钥收费：实际费用记 0，与额度累加一致。按次 / 按张 / 按时长的价格只在成功时成立，
 		// 失败尝试连标准价也记 0；按 token 计价的失败（如流中途出错）保留已消耗 token 的标准价，便于对账上游消耗
@@ -107,47 +116,55 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 		GatewayProviderID: providerID,
 		ProviderName:      providerName,
 		// 路由快照：保存路由换 id 后历史记录仍可展示
-		SourceAPIKeyID:        sourceKeyID,
-		SourceAPIKeyName:      sourceKeyName,
-		SourceGroupID:         u.route.SourceGroupID,
-		SourceGroupName:       sourceGroupName,
-		RequestID:             u.requestID,
-		Attempt:               attempt,
-		AttemptKind:           attemptKind,
-		CooldownUntil:         u.meta.CooldownUntil,
-		FailoverReason:        u.meta.FailoverReason,
-		NextAction:            u.meta.NextAction,
-		RequestedModel:        u.requestedModel,
-		UpstreamModel:         u.upstreamModel,
-		ModelMappingChain:     u.chain,
-		InboundEndpoint:       u.meta.InboundEndpoint,
-		UpstreamEndpoint:      u.meta.UpstreamEndpoint,
-		InboundProtocol:       u.meta.InboundProtocol,
-		UpstreamProtocol:      u.meta.UpstreamProtocol,
-		ProtocolConverted:     u.meta.ProtocolConverted,
-		RequestType:           reqType,
-		ServiceTier:           u.meta.ServiceTier,
-		ReasoningEffort:       u.meta.ReasoningEffort,
-		BillingMode:           billingMode,
-		Unpriced:              unpriced,
-		InputTokens:           tokens.InputTokens,
-		OutputTokens:          tokens.OutputTokens,
-		CacheCreationTokens:   tokens.CacheCreationTokens,
-		CacheReadTokens:       tokens.CacheReadTokens,
-		CacheCreation5mTokens: tokens.CacheCreation5mTokens,
-		CacheCreation1hTokens: tokens.CacheCreation1hTokens,
-		ImageOutputTokens:     tokens.ImageOutputTokens,
-		ReasoningTokens:       tokens.ReasoningTokens,
-		InputCost:             cost.InputCost,
-		OutputCost:            cost.OutputCost,
-		CacheCreationCost:     cost.CacheCreationCost,
-		CacheReadCost:         cost.CacheReadCost,
-		ImageOutputCost:       cost.ImageOutputCost,
-		TotalCost:             cost.TotalCost,
-		ActualCost:            cost.ActualCost,
-		AccountStatsCost:      cost.TotalCost,
-		RateMultiplier:        u.rate,
-		BillingRateMultiplier: u.billingRate,
+		SourceAPIKeyID:             sourceKeyID,
+		SourceAPIKeyName:           sourceKeyName,
+		SourceGroupID:              u.route.SourceGroupID,
+		SourceGroupName:            sourceGroupName,
+		RequestID:                  u.requestID,
+		Attempt:                    attempt,
+		AttemptKind:                attemptKind,
+		CooldownUntil:              u.meta.CooldownUntil,
+		FailoverReason:             u.meta.FailoverReason,
+		NextAction:                 u.meta.NextAction,
+		RequestedModel:             u.requestedModel,
+		UpstreamModel:              u.upstreamModel,
+		ModelMappingChain:          u.chain,
+		InboundEndpoint:            truncateRunes(u.meta.InboundEndpoint, usageEndpointMaxRunes),
+		UpstreamEndpoint:           truncateRunes(u.meta.UpstreamEndpoint, usageEndpointMaxRunes),
+		InboundProtocol:            u.meta.InboundProtocol,
+		UpstreamProtocol:           u.meta.UpstreamProtocol,
+		ProtocolConverted:          u.meta.ProtocolConverted,
+		RequestType:                reqType,
+		ServiceTier:                u.meta.ServiceTier,
+		ReasoningEffort:            u.meta.ReasoningEffort,
+		BillingMode:                billingMode,
+		Unpriced:                   unpriced,
+		InputTokens:                tokens.InputTokens,
+		OutputTokens:               tokens.OutputTokens,
+		CacheCreationTokens:        tokens.CacheCreationTokens,
+		CacheReadTokens:            tokens.CacheReadTokens,
+		CacheCreation5mTokens:      tokens.CacheCreation5mTokens,
+		CacheCreation1hTokens:      tokens.CacheCreation1hTokens,
+		CacheCreation30mTokens:     tokens.CacheCreation30mTokens,
+		CacheCreation12hTokens:     tokens.CacheCreation12hTokens,
+		ImageOutputTokens:          tokens.ImageOutputTokens,
+		ReasoningTokens:            tokens.ReasoningTokens,
+		InputCost:                  cost.InputCost,
+		OutputCost:                 cost.OutputCost,
+		CacheCreationCost:          cost.CacheCreationCost,
+		CacheReadCost:              cost.CacheReadCost,
+		ImageOutputCost:            cost.ImageOutputCost,
+		TotalCost:                  cost.TotalCost,
+		ActualCost:                 cost.ActualCost,
+		PriceSource:                price.Source,
+		InputPricePerToken:         cost.InputPrice,
+		OutputPricePerToken:        cost.OutputPrice,
+		CacheReadPricePerToken:     cost.CacheReadPrice,
+		CacheCreationPricePerToken: cost.CacheCreationPrice,
+		ReasoningEffortMultiplier:  effortMultiplier,
+		AccountStatsCost:           cost.TotalCost,
+		RateMultiplier:             u.rate,
+		BillingRateMultiplier:      u.billingRate,
 		// 账户侧统计用换算后的有效倍率（与路由计费倍率一致），而非独立默认 1
 		AccountRateMultiplier: u.rate,
 		Stream:                u.stream,
@@ -168,6 +185,18 @@ func (rt *Runtime) recordUsage(c *gin.Context, u usageRecord) {
 	rt.saveUsageLog(item)
 	if u.success && cost.ActualCost > 0 {
 		rt.addKeyQuotaUsed(u.key.ID, cost.ActualCost)
+	}
+}
+
+// usageBucketsForUpstream 把上游 usage 拆成互斥桶再计费 / 落库。
+// OpenAI（Chat / Responses）及未知协议的输入 token 含缓存明细，需减去（对齐 sub2api RecordUsage）；
+// Anthropic 的 input_tokens 本身不含缓存，Gemini 在 ParseGeminiUsage 已扣减 cached，原样使用。
+func usageBucketsForUpstream(tokens pricing.UsageTokens, upstreamKind protocolKind) pricing.UsageTokens {
+	switch protocol.NormalizeKind(upstreamKind) {
+	case protocol.KindAnthropic, protocol.KindGemini:
+		return tokens
+	default:
+		return pricing.SplitOpenAIUsageBuckets(tokens)
 	}
 }
 

@@ -7,9 +7,11 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/gateway/pricing"
+	"github.com/bejix/upstream-ops/backend/gateway/protocol"
 	"github.com/tidwall/gjson"
 )
 
@@ -36,7 +38,7 @@ func scanRequestFacts(path string, body []byte) requestFacts {
 	if !looksLikeJSONObject(body) {
 		return f
 	}
-	var reasoning, outputConfig, thinking, tools, input gjson.Result
+	var reasoning, outputConfig, thinking, generationConfig, tools, input gjson.Result
 	var reasoningEffort, size, resolution string
 	gjson.ParseBytes(body).ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
@@ -60,6 +62,8 @@ func scanRequestFacts(path string, body []byte) requestFacts {
 			outputConfig = value
 		case "thinking":
 			thinking = value
+		case "generationConfig", "generation_config":
+			generationConfig = value
 		case "n":
 			if n := int(value.Int()); value.Type == gjson.Number && n > 0 {
 				f.billing.RequestCount = n
@@ -91,8 +95,9 @@ func scanRequestFacts(path string, body []byte) requestFacts {
 
 	thinkingType := strings.ToLower(strings.TrimSpace(thinking.Get("type").String()))
 	f.thinkingEnabled = thinkingType == "enabled" || thinkingType == "adaptive"
+	geminiIntent := geminiThinkingIntentFromResult(generationConfig)
 	f.reasoningEffort = reasoningEffortFrom(f.model, reasoning.Get("effort").String(), reasoningEffort,
-		outputConfig.Get("effort").String(), f.thinkingEnabled)
+		outputConfig.Get("effort").String(), geminiIntent, f.thinkingEnabled)
 
 	if f.billing.EndpointMode == pricing.BillingModeVideo && f.billing.SizeTier == "" {
 		f.billing.SizeTier = "480p"
@@ -132,8 +137,32 @@ func baseBillingInput(path string) pricing.BillingInput {
 	return input
 }
 
+// geminiThinkingIntentFromResult 从 Gemini generationConfig 的 thinkingConfig 抽出统一推理意图。
+func geminiThinkingIntentFromResult(generationConfig gjson.Result) protocol.ReasoningIntent {
+	if !generationConfig.IsObject() {
+		return protocol.ReasoningIntent{}
+	}
+	tc := generationConfig.Get("thinkingConfig")
+	if !tc.IsObject() {
+		tc = generationConfig.Get("thinking_config")
+	}
+	if !tc.IsObject() {
+		return protocol.ReasoningIntent{}
+	}
+	var tcMap map[string]any
+	if err := json.Unmarshal([]byte(tc.Raw), &tcMap); err != nil {
+		return protocol.ReasoningIntent{}
+	}
+	return protocol.GeminiRequestIntent(map[string]any{
+		"generationConfig": map[string]any{"thinkingConfig": tcMap},
+	})
+}
+
 // reasoningEffortFrom 推理档位的取值优先级（对齐 sub2api，见 ExtractMetaFromBody 注释）。
-func reasoningEffortFrom(model, nestedEffort, flatEffort, outputEffort string, thinkingEnabled bool) string {
+func reasoningEffortFrom(model, nestedEffort, flatEffort, outputEffort string, geminiIntent protocol.ReasoningIntent, thinkingEnabled bool) string {
+	if _, intent := protocol.ParseReasoningSuffix(model); intent.IsSet() {
+		return intent.Label()
+	}
 	if e := normalizeOpenAIReasoningEffort(nestedEffort); e != "" {
 		return e
 	}
@@ -142,6 +171,9 @@ func reasoningEffortFrom(model, nestedEffort, flatEffort, outputEffort string, t
 	}
 	if e := normalizeClaudeOutputEffort(outputEffort); e != "" {
 		return e
+	}
+	if geminiIntent.IsSet() {
+		return geminiIntent.Label()
 	}
 	if e := deriveReasoningEffortFromModel(model); e != "" {
 		return e

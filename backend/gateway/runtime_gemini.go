@@ -35,7 +35,8 @@ func parseGeminiModelAction(raw string) (model, action string) {
 // HandleGeminiGenerate POST /v1beta/models/{model}:{action}
 func (rt *Runtime) HandleGeminiGenerate(c *gin.Context) {
 	_ = ensureGatewayRequestID(c)
-	model, action := parseGeminiModelAction(c.Param("modelAction"))
+	rawModel, action := parseGeminiModelAction(c.Param("modelAction"))
+	model, suffixIntent := protocol.ParseReasoningSuffix(rawModel)
 	if !geminiModelSegment.MatchString(model) {
 		writeError(c, protocol.KindGemini, newGatewayError(http.StatusBadRequest, "invalid_request_error", "invalid model name"))
 		return
@@ -44,12 +45,16 @@ func (rt *Runtime) HandleGeminiGenerate(c *gin.Context) {
 	switch strings.ToLower(action) {
 	case "generatecontent":
 		stream := false
-		rt.handleForward(c, forwardRequest{Path: path, Kind: protocol.KindGemini, Model: model, Stream: &stream})
+		rt.handleForward(c, forwardRequest{
+			Path: path, Kind: protocol.KindGemini, Model: model, Stream: &stream,
+			ReasoningIntent: suffixIntent,
+		})
 	case "streamgeneratecontent":
 		stream := true
 		rt.handleForward(c, forwardRequest{
 			Path: path, Kind: protocol.KindGemini, Model: model, Stream: &stream,
-			GeminiArray: !strings.EqualFold(c.Query("alt"), "sse"),
+			GeminiArray:     !strings.EqualFold(c.Query("alt"), "sse"),
+			ReasoningIntent: suffixIntent,
 		})
 	case "counttokens":
 		rt.handleGeminiCountTokens(c, model)

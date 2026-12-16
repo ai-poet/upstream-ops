@@ -480,6 +480,9 @@ func TestSSEEventHasPayload(t *testing.T) {
 	if sseEventHasPayload(nil) || sseEventHasPayload([]string{": PING", ":"}) {
 		t.Fatal("comment-only events must not count as payload")
 	}
+	if sseEventHasPayload([]string{`{"error":{"message":"quota exhausted"}}`}) {
+		t.Fatal("non-SSE text must not count as payload")
+	}
 	if !sseEventHasPayload([]string{"data: {\"x\":1}"}) {
 		t.Fatal("data line should count as payload")
 	}
