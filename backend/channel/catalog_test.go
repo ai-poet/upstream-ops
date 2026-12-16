@@ -349,11 +349,14 @@ func TestGetUpstreamCatalogDegradedAndSub2APISerializeNonNullArraysAndRedactErro
 	t.Run("authenticated sub2api returns platform_pool with non-null arrays", func(t *testing.T) {
 		svc, _ := testService(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v1/auth/me" {
+			switch r.URL.Path {
+			case "/api/v1/auth/me":
 				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":1,"balance":10}}`))
-				return
+			case "/api/v1/settings/public":
+				_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"model_plaza_enabled":false,"available_channels_enabled":false}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
-			w.WriteHeader(http.StatusNotFound)
 		}))
 		defer srv.Close()
 

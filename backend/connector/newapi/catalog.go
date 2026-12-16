@@ -64,7 +64,7 @@ func (c *Client) getRawWithLimit(ctx context.Context, url string, session *conne
 		return nil, err
 	}
 	if resp.IsError() {
-		return nil, connector.HTTPStatusError(resp.StatusCode(), resp.Body())
+		return nil, newAPIHTTPError(resp.StatusCode(), resp.Body())
 	}
 	body := resp.Body()
 	if limit > 0 && len(body) > limit {

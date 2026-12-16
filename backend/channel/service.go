@@ -131,7 +131,8 @@ func (s *Service) ApplyHTTPConfig(conn any) {
 //
 // 两种鉴权方式二选一：
 //   - Cookie：浏览器 DevTools 里拷出来的整条 Cookie 头（典型形如 session=xxxxx; ...）
-//   - AccessToken：NewAPI「个人设置 / 生成的系统访问令牌」即 user.access_token（32 位字符串）
+//   - AccessToken：NewAPI 访问令牌。新版（rc.41+）为「安全设置 / 访问令牌」创建的 nap_ 前缀带作用域令牌，
+//     旧版为个人设置页的 32 位系统访问令牌（新版站点会在过渡期后停用）。
 //     发给上游时走 Authorization 头而不是 Cookie 头，session 续期无关。
 //
 // UserID：上游账号 ID（NewAPI 个人设置页可见，作为 New-Api-User 请求头必填）
@@ -153,29 +154,29 @@ type Sub2APITokenCredential struct {
 //   - password: Password 必填；Username 为登录账号
 //   - token:    TokenCredential 必填（已序列化为 JSON 字符串）；Username 仅作展示备注
 type CreateInput struct {
-	Name                   string
-	Type                   storage.ChannelType
-	SiteURL                string
-	Username               string
-	SortOrder              int
-	Password               string
-	CredentialMode         storage.CredentialMode
-	TokenCredential        string // JSON：password 模式时为空
-	LoginExtraParams       string
-	TurnstileEnabled       bool
-	IgnoreAnnouncements    bool
-	SubscriptionEnabled    bool
-	ProxyEnabled           bool
-	CaptchaConfigID        *uint
-	BalanceThreshold       float64
-	RechargeMultiplier     *float64
-	RechargeMultiplierMode string
-	MonitorEnabled         bool
+	Name                        string
+	Type                        storage.ChannelType
+	SiteURL                     string
+	Username                    string
+	SortOrder                   int
+	Password                    string
+	CredentialMode              storage.CredentialMode
+	TokenCredential             string // JSON：password 模式时为空
+	LoginExtraParams            string
+	TurnstileEnabled            bool
+	IgnoreAnnouncements         bool
+	SubscriptionEnabled         bool
+	ProxyEnabled                bool
+	CaptchaConfigID             *uint
+	BalanceThreshold            float64
+	RechargeMultiplier          *float64
+	RechargeMultiplierMode      string
+	MonitorEnabled              bool
 	OnlyCreatedKeyGroupsEnabled bool
-	Tags                   []string
-	Notes                  string
-	RedemptionStoreURL     string
-	GroupName              string
+	Tags                        []string
+	Notes                       string
+	RedemptionStoreURL          string
+	GroupName                   string
 }
 
 func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
@@ -200,28 +201,28 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		return nil, fmt.Errorf("encrypt credential: %w", err)
 	}
 	c := &storage.Channel{
-		Name:                   in.Name,
-		Type:                   in.Type,
-		SiteURL:                in.SiteURL,
-		Username:               in.Username,
-		SortOrder:              normalizeSortOrder(in.SortOrder),
-		PasswordCipher:         enc,
-		CredentialMode:         mode,
-		LoginExtraParams:       loginExtraParams,
-		TurnstileEnabled:       in.TurnstileEnabled && mode == storage.CredentialModePassword, // token 模式不需要打码
-		IgnoreAnnouncements:    in.IgnoreAnnouncements,
-		SubscriptionEnabled:    in.SubscriptionEnabled,
-		ProxyEnabled:           in.ProxyEnabled,
-		CaptchaConfigID:        in.CaptchaConfigID,
-		BalanceThreshold:       in.BalanceThreshold,
-		RechargeMultiplier:     normalizeRechargeMultiplier(in.RechargeMultiplier),
-		RechargeMultiplierMode: connector.NormalizeRechargeMultiplierMode(in.RechargeMultiplierMode),
-		MonitorEnabled:         in.MonitorEnabled,
+		Name:                        in.Name,
+		Type:                        in.Type,
+		SiteURL:                     in.SiteURL,
+		Username:                    in.Username,
+		SortOrder:                   normalizeSortOrder(in.SortOrder),
+		PasswordCipher:              enc,
+		CredentialMode:              mode,
+		LoginExtraParams:            loginExtraParams,
+		TurnstileEnabled:            in.TurnstileEnabled && mode == storage.CredentialModePassword, // token 模式不需要打码
+		IgnoreAnnouncements:         in.IgnoreAnnouncements,
+		SubscriptionEnabled:         in.SubscriptionEnabled,
+		ProxyEnabled:                in.ProxyEnabled,
+		CaptchaConfigID:             in.CaptchaConfigID,
+		BalanceThreshold:            in.BalanceThreshold,
+		RechargeMultiplier:          normalizeRechargeMultiplier(in.RechargeMultiplier),
+		RechargeMultiplierMode:      connector.NormalizeRechargeMultiplierMode(in.RechargeMultiplierMode),
+		MonitorEnabled:              in.MonitorEnabled,
 		OnlyCreatedKeyGroupsEnabled: in.OnlyCreatedKeyGroupsEnabled,
-		Tags:                   storage.NormalizeChannelTags(in.Tags),
-		Notes:                  strings.TrimSpace(in.Notes),
-		RedemptionStoreURL:     strings.TrimSpace(in.RedemptionStoreURL),
-		GroupName:              strings.TrimSpace(in.GroupName),
+		Tags:                        storage.NormalizeChannelTags(in.Tags),
+		Notes:                       strings.TrimSpace(in.Notes),
+		RedemptionStoreURL:          strings.TrimSpace(in.RedemptionStoreURL),
+		GroupName:                   strings.TrimSpace(in.GroupName),
 	}
 	if mode == storage.CredentialModeToken {
 		// token 模式不依赖打码 provider
@@ -235,28 +236,28 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 
 // UpdateInput 编辑渠道的可选字段。Password / TokenCredential 为空表示不修改凭据。
 type UpdateInput struct {
-	Name                   *string
-	SiteURL                *string
-	Username               *string
-	SortOrder              *int
-	Password               *string
-	CredentialMode         *storage.CredentialMode
-	TokenCredential        *string // JSON
-	LoginExtraParams       *string
-	TurnstileEnabled       *bool
-	IgnoreAnnouncements    *bool
-	SubscriptionEnabled    *bool
-	ProxyEnabled           *bool
-	CaptchaConfigID        *uint
-	BalanceThreshold       *float64
-	RechargeMultiplier     *float64
-	RechargeMultiplierMode *string
-	MonitorEnabled         *bool
+	Name                        *string
+	SiteURL                     *string
+	Username                    *string
+	SortOrder                   *int
+	Password                    *string
+	CredentialMode              *storage.CredentialMode
+	TokenCredential             *string // JSON
+	LoginExtraParams            *string
+	TurnstileEnabled            *bool
+	IgnoreAnnouncements         *bool
+	SubscriptionEnabled         *bool
+	ProxyEnabled                *bool
+	CaptchaConfigID             *uint
+	BalanceThreshold            *float64
+	RechargeMultiplier          *float64
+	RechargeMultiplierMode      *string
+	MonitorEnabled              *bool
 	OnlyCreatedKeyGroupsEnabled *bool
-	Tags                   *[]string // nil 表示不修改；空切片表示清空
-	Notes                  *string
-	RedemptionStoreURL     *string
-	GroupName              *string // nil 表示不修改；空字符串表示移出分组
+	Tags                        *[]string // nil 表示不修改；空切片表示清空
+	Notes                       *string
+	RedemptionStoreURL          *string
+	GroupName                   *string // nil 表示不修改；空字符串表示移出分组
 }
 
 func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
@@ -470,10 +471,10 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		cookie := strings.TrimSpace(cred.Cookie)
 		accessToken := strings.TrimSpace(cred.AccessToken)
 		if cookie == "" && accessToken == "" {
-			return errors.New("NewAPI token 模式需要 Cookie 或系统访问令牌（二选一）")
+			return errors.New("NewAPI token 模式需要 Cookie 或访问令牌（二选一）")
 		}
 		if cookie != "" && accessToken != "" {
-			return errors.New("NewAPI token 模式 Cookie 与系统访问令牌只能二选一")
+			return errors.New("NewAPI token 模式 Cookie 与访问令牌只能二选一")
 		}
 		if strings.TrimSpace(cred.UserID) == "" {
 			return errors.New("NewAPI token 模式需要 User ID（在 NewAPI 个人设置页查看）")

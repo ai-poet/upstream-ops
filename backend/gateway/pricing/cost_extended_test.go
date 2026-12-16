@@ -1,6 +1,7 @@
 package pricing
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -135,15 +136,22 @@ func TestCalculateCost_CacheCreation12hAndFixedEffortMultiplier(t *testing.T) {
 
 func TestCatalogSourcesAndOverrideFields(t *testing.T) {
 	cat := NewCatalog(nil)
-	if p := cat.Resolve("gpt-4o"); p.Source != PriceSourceLiteLLM {
-		t.Fatalf("default source = %q, want %q", p.Source, PriceSourceLiteLLM)
+	if p := cat.Resolve("gpt-4o"); !strings.HasPrefix(p.Source, "models.dev:openai/gpt-4o") {
+		t.Fatalf("models.dev source = %q, want models.dev:openai/gpt-4o*", p.Source)
+	}
+	if p := cat.Resolve("claude-sonnet-4-5"); p.Source != PriceSourceLiteLLM {
+		t.Fatalf("litellm source = %q, want %q", p.Source, PriceSourceLiteLLM)
 	}
 	if p := cat.Resolve("grok-build-0.1"); p.Source != PriceSourceFallback {
 		t.Fatalf("fallback source = %q, want %q", p.Source, PriceSourceFallback)
 	}
 	items := cat.ListDefaults("gpt-4o")
-	if len(items) == 0 || items[0].Source != PriceSourceLiteLLM {
+	if len(items) == 0 || !strings.HasPrefix(items[0].Source, "models.dev:openai/gpt-4o") {
 		t.Fatalf("list defaults source = %+v", items)
+	}
+	liteItems := cat.ListDefaults("claude-sonnet-4-5")
+	if len(liteItems) == 0 || liteItems[0].Source != PriceSourceLiteLLM {
+		t.Fatalf("list defaults litellm source = %+v", liteItems)
 	}
 
 	ov := pricingFromOverride(&storage.ModelPriceOverride{

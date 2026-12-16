@@ -92,6 +92,9 @@ type Catalog struct {
 	prefixed  map[string]string
 	fallbacks map[string]ModelPricing
 	overrides *storage.ModelPriceOverrides
+	// modelsDev 官方参考价索引（小写模型 ID → 价格），整体替换，不做增量修改。
+	modelsDev     map[string]ModelPricing
+	modelsDevETag string
 	// overrideCache 价格覆盖整表缓存（计费每个请求都要查，表很小）；写入后随网关配置版本失效
 	overrideCacheOnce sync.Once
 	overrideCache     *cfgcache.Cache[string, priceOverrideSnapshot]
@@ -105,11 +108,13 @@ type Catalog struct {
 	// ref 参考价目表（见 reference.go）
 	ref    referenceTable
 	stopCh chan struct{}
-	wg     sync.WaitGroup
-	cfg    config.PricingConfig
-	client *http.Client
-	log    *slog.Logger
-	hash   string
+	// cancelSync 取消进行中的 models.dev 下载，避免 Stop 等满请求超时。
+	cancelSync context.CancelFunc
+	wg         sync.WaitGroup
+	cfg        config.PricingConfig
+	client     *http.Client
+	log        *slog.Logger
+	hash       string
 }
 
 func NewCatalog(overrides *storage.ModelPriceOverrides) *Catalog {
@@ -119,6 +124,9 @@ func NewCatalog(overrides *storage.ModelPriceOverrides) *Catalog {
 		overrides: overrides,
 	}
 	c.loadDefaults(defaultPricesJSON)
+	if _, err := c.loadModelsDev(modelsDevSnapshotJSON); err != nil {
+		panic("embedded models.dev snapshot: " + err.Error())
+	}
 	c.seedFallbackPrices()
 	return c
 }
@@ -289,6 +297,9 @@ func (c *Catalog) Start(cfg config.PricingConfig, log *slog.Logger) {
 	if err := c.loadCached(); err != nil {
 		c.logError("load cached pricing failed", err)
 	}
+	if err := c.loadModelsDevCached(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.logError("load cached models.dev prices failed; using embedded snapshot", err)
+	}
 	if !cfg.Enabled {
 		return
 	}
@@ -296,17 +307,31 @@ func (c *Catalog) Start(cfg config.PricingConfig, log *slog.Logger) {
 		c.logError("initial pricing sync failed; using cached or embedded prices", err)
 	}
 
-	interval := time.Duration(cfg.HashCheckIntervalMinutes) * time.Minute
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	c.runMu.Lock()
+	c.cancelSync = cancelSync
+	c.runMu.Unlock()
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		ticker := time.NewTicker(interval)
+		defer cancelSync()
+		// models.dev 首次同步放到后台（完整数据约 7MB），失败时继续用缓存或内置快照。
+		if err := c.syncModelsDev(syncCtx); err != nil {
+			c.logError("initial models.dev sync failed; using cached or embedded prices", err)
+		}
+		ticker := time.NewTicker(time.Duration(cfg.HashCheckIntervalMinutes) * time.Minute)
 		defer ticker.Stop()
+		modelsDevTicker := time.NewTicker(time.Duration(cfg.ModelsDevIntervalHours) * time.Hour)
+		defer modelsDevTicker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				if err := c.sync(); err != nil {
 					c.logError("pricing sync failed", err)
+				}
+			case <-modelsDevTicker.C:
+				if err := c.syncModelsDev(syncCtx); err != nil {
+					c.logError("models.dev sync failed", err)
 				}
 			case <-stopCh:
 				return
@@ -323,7 +348,12 @@ func (c *Catalog) Stop() {
 	c.runMu.Lock()
 	stopCh := c.stopCh
 	c.stopCh = nil
+	cancelSync := c.cancelSync
+	c.cancelSync = nil
 	c.runMu.Unlock()
+	if cancelSync != nil {
+		cancelSync()
+	}
 	if stopCh != nil {
 		close(stopCh)
 		c.wg.Wait()
@@ -541,18 +571,6 @@ func (c *Catalog) seedFallbackPrices() {
 	c.fallbacks["gpt-6-luna"] = gpt6(0.1e-6, 0.5e-6, 0.125e-6, 0.01e-6)
 	c.fallbacks["gpt-6-astra"] = gpt6(10e-6, 50e-6, 12.5e-6, 1e-6)
 
-	// xAI Grok 4.5: $2 / $6 / cached $0.50 per MTok
-	c.fallbacks["grok-4.5"] = ModelPricing{
-		InputPricePerToken:     2e-6,
-		OutputPricePerToken:    6e-6,
-		CacheReadPricePerToken: 0.5e-6,
-	}
-	// xAI Grok 4.3: $1.25 / $2.50 / cached $0.20 per MTok
-	c.fallbacks["grok-4.3"] = ModelPricing{
-		InputPricePerToken:     1.25e-6,
-		OutputPricePerToken:    2.5e-6,
-		CacheReadPricePerToken: 0.2e-6,
-	}
 	// xAI Grok Build 0.1: $1 / $2 / cached $0.20 per MTok
 	c.fallbacks["grok-build-0.1"] = ModelPricing{
 		InputPricePerToken:     1e-6,
@@ -589,16 +607,6 @@ func (c *Catalog) seedFallbackPrices() {
 		InputPricePerToken:  2.8e-7,
 		OutputPricePerToken: 4e-7,
 	}
-	c.fallbacks["deepseek-v4-flash"] = ModelPricing{
-		InputPricePerToken:     1.4e-7,
-		OutputPricePerToken:    2.8e-7,
-		CacheReadPricePerToken: 2.8e-9,
-	}
-	c.fallbacks["deepseek-v4-pro"] = ModelPricing{
-		InputPricePerToken:     4.35e-7,
-		OutputPricePerToken:    8.7e-7,
-		CacheReadPricePerToken: 3.625e-9,
-	}
 	for name, p := range c.fallbacks {
 		p.ModelName = name
 		p.Source = PriceSourceFallback
@@ -629,16 +637,25 @@ type DefaultPriceItem struct {
 	Source string `json:"source"`
 }
 
-// ListDefaults 返回内置价目表（含硬编码 fallback），可选子串过滤。
+// ListDefaults 返回系统默认价（models.dev 优先，其次 LiteLLM，再硬编码 fallback），可选子串过滤。
 func (c *Catalog) ListDefaults(query string) []DefaultPriceItem {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(query))
-	merged := make(map[string]ModelPricing, len(c.defaults)+len(c.fallbacks))
+	merged := make(map[string]ModelPricing, len(c.modelsDev)+len(c.defaults)+len(c.fallbacks))
 	for k, v := range c.defaults {
 		merged[k] = v
 	}
-	// fallback 仅在 defaults 未覆盖时展示
+	for k, v := range c.modelsDev {
+		if lite, ok := c.defaults[k]; ok {
+			if lite.BillingMode != BillingModeToken {
+				continue
+			}
+			v = fillMissingPricing(v, lite)
+		}
+		merged[k] = v
+	}
+	// fallback 仅在 models.dev / defaults 未覆盖时展示
 	for k, v := range c.fallbacks {
 		if _, ok := merged[k]; !ok {
 			merged[k] = v
@@ -673,14 +690,16 @@ func (c *Catalog) ListDefaults(query string) []DefaultPriceItem {
 	return out
 }
 
-// Resolve 优先 override，再 LiteLLM 默认表（模糊匹配），再硬编码家族回退。
-// 对齐 sub2api：BillingService.GetModelPricing → PricingService → fallbackPrices。
+// Resolve 价格解析顺序：DB 覆盖 > models.dev（官方参考价）> LiteLLM 表 > 硬编码家族回退。
+//
+// 选中 models.dev 记录后只用 LiteLLM 补它缺的字段（见 fillMissingPricing），不跨来源拼价。
+// 图片 / 按次等非 token 计费的模型以 LiteLLM 为准：models.dev 没有按张、按秒的价格。
 func (c *Catalog) Resolve(model string) ModelPricing {
 	p, _ := c.Lookup(model)
 	return p
 }
 
-// Lookup 同 Resolve，另外返回是否找到了价格：false 表示覆盖、价目表与家族回退里都没有这个模型，
+// Lookup 同 Resolve，另外返回是否找到了价格：false 表示覆盖、models.dev、价目表与家族回退里都没有这个模型，
 // 按它计费的费用会是 0。管理员在覆盖里显式设成 0 的算找到（有意免费）。
 func (c *Catalog) Lookup(model string) (ModelPricing, bool) {
 	model = strings.TrimSpace(model)
@@ -695,44 +714,93 @@ func (c *Catalog) Lookup(model string) (ModelPricing, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	for _, candidate := range modelLookupCandidates(model) {
-		if p, ok := c.defaults[candidate]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
+	variants := modelNameVariants(model)
+	lite, liteOK := c.lookupDefaults(variants)
+	if liteOK && (lite.BillingMode != BillingModeToken || (!lite.HasTokenPrice() && lite.OutputPricePerImage > 0)) {
+		return lite, true
+	}
+	if md, ok := c.lookupModelsDev(variants); ok {
+		if liteOK {
+			return fillMissingPricing(md, lite), true
+		}
+		return md, true
+	}
+	if liteOK {
+		return lite, true
+	}
+	// 硬编码家族回退：别名先落到 models.dev / LiteLLM 的主型号，最后才用硬编码价
+	if p := c.fallbackForModel(model); p.HasTokenPrice() {
+		return p, true
+	}
+	return ModelPricing{}, false
+}
+
+// lookupDefaults 在 LiteLLM 表中按变体顺序查找（含「渠道/模型」裸名索引）。调用方须持有 c.mu 读锁。
+func (c *Catalog) lookupDefaults(variants []string) (ModelPricing, bool) {
+	for _, v := range variants {
+		if p, ok := c.defaults[v]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
 			return p, true
 		}
 	}
-
-	// 日期后缀模糊：claude-xxx-20250219 → claude-xxx
-	for _, candidate := range modelLookupCandidates(model) {
-		if i := strings.LastIndex(candidate, "-20"); i > 0 && len(candidate)-i >= 9 {
-			base := candidate[:i]
-			if p, ok := c.defaults[base]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
-				return p, true
-			}
-		}
-		// 4-5 ↔ 4.5 变体
-		alt := strings.ReplaceAll(candidate, "-4-5-", "-4.5-")
-		alt = strings.ReplaceAll(alt, "-4-5", "-4.5")
-		if alt != candidate {
-			if p, ok := c.defaults[alt]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
-				return p, true
-			}
-		}
-	}
-
-	// 价目表里只有「渠道/模型」形式的条目
-	for _, candidate := range modelLookupCandidates(model) {
-		if key, ok := c.prefixed[candidate]; ok {
+	for _, v := range variants {
+		if key, ok := c.prefixed[v]; ok {
 			if p, ok := c.defaults[key]; ok && (p.HasTokenPrice() || p.OutputPricePerImage > 0) {
 				return p, true
 			}
 		}
 	}
-
-	// 硬编码家族回退（含 grok-4.5）
-	if p := c.fallbackForModel(model); p.HasTokenPrice() {
-		return p, true
-	}
 	return ModelPricing{}, false
+}
+
+var (
+	modelDateSuffix   = regexp.MustCompile(`(-20\d{6}|-\d{4}-\d{2}-\d{2}|@\d{8})$`)
+	modelVersionDash  = regexp.MustCompile(`(\d)-(\d)`)
+	modelVersionDot   = regexp.MustCompile(`(\d)\.(\d)`)
+	modelLooseSuffixs = []string{"-latest", "-thinking", ":thinking", "-v1:0"}
+)
+
+// modelNameVariants 生成查价用的候选名，从精确到宽松：
+// 原名（小写、去 models/）→ 去组织前缀 → 去日期 / -latest / -thinking / -v1:0 后缀 →
+// 版本号「4-5」与「4.5」互换。
+func modelNameVariants(model string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	base := modelLookupCandidates(model)
+	for _, c := range base {
+		add(c)
+	}
+	stripped := make([]string, 0, len(base))
+	for _, c := range base {
+		v := c
+		for changed := true; changed; {
+			changed = false
+			if loc := modelDateSuffix.FindStringIndex(v); loc != nil && loc[0] > 0 {
+				v, changed = v[:loc[0]], true
+			}
+			for _, suffix := range modelLooseSuffixs {
+				if strings.HasSuffix(v, suffix) && len(v) > len(suffix) {
+					v, changed = strings.TrimSuffix(v, suffix), true
+				}
+			}
+		}
+		add(v)
+		stripped = append(stripped, v)
+	}
+	for _, v := range append(base, stripped...) {
+		add(modelVersionDash.ReplaceAllString(v, "$1.$2"))
+		add(modelVersionDot.ReplaceAllString(v, "$1-$2"))
+	}
+	return out
 }
 
 func pricingFromOverride(item *storage.ModelPriceOverride) ModelPricing {
@@ -805,16 +873,16 @@ func (c *Catalog) fallbackForModel(model string) ModelPricing {
 	modelLower := strings.ToLower(strings.TrimSpace(model))
 	switch modelLower {
 	case "grok", "grok-latest", "grok-4.5", "grok-4.5-latest", "grok-build-latest":
-		return c.fallbacks["grok-4.5"]
+		return c.priceOrFallback("grok-4.5")
 	case "grok-4.3",
 		"grok-4.20-0309-reasoning",
 		"grok-4.20-0309-non-reasoning",
 		"grok-4.20-multi-agent-0309",
 		"grok-4.20-reasoning",
 		"grok-4.20-non-reasoning":
-		return c.fallbacks["grok-4.3"]
+		return c.priceOrFallback("grok-4.3")
 	case "grok-build", "grok-build-0.1", "grok-composer", "grok-composer-2.5-fast", "composer-2.5":
-		return c.fallbacks["grok-build-0.1"]
+		return c.priceOrFallback("grok-build-0.1")
 	}
 	// 精确名的硬编码回退（gpt-6.x 等）
 	if p, ok := c.fallbacks[modelLower]; ok && p.HasTokenPrice() {
@@ -822,13 +890,13 @@ func (c *Catalog) fallbackForModel(model string) ModelPricing {
 	}
 	// 前缀宽松匹配：grok-4.5-xxx
 	if strings.HasPrefix(modelLower, "grok-4.5") {
-		return c.fallbacks["grok-4.5"]
+		return c.priceOrFallback("grok-4.5")
 	}
 	if strings.HasPrefix(modelLower, "grok-4.3") {
-		return c.fallbacks["grok-4.3"]
+		return c.priceOrFallback("grok-4.3")
 	}
 	if strings.HasPrefix(modelLower, "grok-build") {
-		return c.fallbacks["grok-build-0.1"]
+		return c.priceOrFallback("grok-build-0.1")
 	}
 
 	// DeepSeek 家族：上游常带 deepseek/ 前缀或日期/变体后缀
@@ -861,8 +929,14 @@ func (c *Catalog) fallbackForModel(model string) ModelPricing {
 	return ModelPricing{}
 }
 
-// priceOrFallback 优先 defaults 表，其次 seed fallbacks。
+// priceOrFallback 优先 models.dev，其次 LiteLLM 表，最后 seed fallbacks。
 func (c *Catalog) priceOrFallback(name string) ModelPricing {
+	if p, ok := c.modelsDev[name]; ok && p.HasTokenPrice() {
+		if lite, ok := c.defaults[name]; ok {
+			return fillMissingPricing(p, lite)
+		}
+		return p
+	}
 	if p, ok := c.defaults[name]; ok && p.HasTokenPrice() {
 		return p
 	}
